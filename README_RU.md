@@ -2,7 +2,23 @@
 
 [English version](README.md)
 
+![Code Editor](docs/screenshots/banner.png)
+
 Веб-редактор кода на Monaco, Fastify, Socket.IO и SQLite. Пользователи создают проекты, редактируют файлы в браузере, приглашают соавторов и обмениваются сообщениями в чате проекта.
+
+Живая демо-версия: https://code.lordofsunshine.wiki
+
+## Скриншоты
+
+![Редактор](docs/screenshots/editor.png)
+
+![Редактор с предпросмотром](docs/screenshots/editor-preview.png)
+
+![Чат проекта](docs/screenshots/chat.png)
+
+![Вход](docs/screenshots/auth.png)
+
+![Главная страница](docs/screenshots/landing.png)
 
 ## Возможности
 

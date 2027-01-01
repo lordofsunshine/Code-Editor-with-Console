@@ -2,7 +2,23 @@
 
 [Русская версия](README_RU.md)
 
+![Code Editor](docs/screenshots/banner.png)
+
 Web-based code editor built on Monaco, Fastify, Socket.IO and SQLite. Users create projects, edit files in the browser, share projects with other users and chat inside a project.
+
+Live demo: https://code.lordofsunshine.wiki
+
+## Screenshots
+
+![Editor](docs/screenshots/editor.png)
+
+![Editor with live preview](docs/screenshots/editor-preview.png)
+
+![Project chat](docs/screenshots/chat.png)
+
+![Sign in](docs/screenshots/auth.png)
+
+![Landing page](docs/screenshots/landing.png)
 
 ## Features
 
