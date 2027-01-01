@@ -421,14 +421,14 @@ async function renderHTMLPreview(htmlFile, allFiles, iframe) {
             new RegExp(`(href=["'])${escapeRegex(value)}(["'])`, 'gi')
           ];
           attrPatterns.forEach(regex => {
-            processed = processed.replace(regex, `$1${dataUri}$2`);
+            processed = processed.replace(regex, (match, prefix, suffix) => `${prefix}${dataUri}${suffix}`);
           });
         });
       }
 
       candidates.forEach(value => {
         const cssRegex = new RegExp(`(url\\(["']?)${escapeRegex(value)}(["']?\\))`, 'gi');
-        processed = processed.replace(cssRegex, `url(${dataUri})`);
+        processed = processed.replace(cssRegex, (match, prefix, suffix) => `${prefix}${dataUri}${suffix}`);
       });
     }
 
@@ -473,7 +473,7 @@ async function renderHTMLPreview(htmlFile, allFiles, iframe) {
     }
 
     replacements.forEach(({ original, replacement }) => {
-      processed = processed.replace(original, replacement);
+      processed = processed.split(original).join(replacement);
     });
 
     return processed;
@@ -482,6 +482,7 @@ async function renderHTMLPreview(htmlFile, allFiles, iframe) {
   html = await processMediaInContent(html, mediaFiles, htmlFileEntry.path, 'html');
 
   const cssOutput = new Map();
+  let replacedStyles = false;
   for (const cssFile of cssFiles) {
     if (!cssFile.content) {
       try {
@@ -502,11 +503,15 @@ async function renderHTMLPreview(htmlFile, allFiles, iframe) {
     const candidates = buildReferenceCandidates(htmlFileEntry.path, cssFile.path, cssFile.name);
     candidates.forEach(value => {
       const regex = new RegExp(`<link[^>]*href=["']${escapeRegex(value)}["'][^>]*>`, 'gi');
-      html = html.replace(regex, `<style>${finalCSS}</style>`);
+      html = html.replace(regex, () => {
+        replacedStyles = true;
+        return `<style>${finalCSS}</style>`;
+      });
     });
   }
 
   const jsOutput = new Map();
+  let replacedScripts = false;
   for (const jsFile of jsFiles) {
     if (!jsFile.content) {
       try {
@@ -526,7 +531,10 @@ async function renderHTMLPreview(htmlFile, allFiles, iframe) {
     const candidates = buildReferenceCandidates(htmlFileEntry.path, jsFile.path, jsFile.name);
     candidates.forEach(value => {
       const regex = new RegExp(`<script[^>]*src=["']${escapeRegex(value)}["'][^>]*></script>`, 'gi');
-      html = html.replace(regex, `<script>${scriptContent}</script>`);
+      html = html.replace(regex, () => {
+        replacedScripts = true;
+        return `<script>${scriptContent}</script>`;
+      });
     });
   }
 
@@ -540,19 +548,19 @@ async function renderHTMLPreview(htmlFile, allFiles, iframe) {
     inlinedScripts += `<script>${script}</script>\n`;
   });
 
-  if (!html.includes('<link') && inlinedStyles) {
+  if (!replacedStyles && !html.includes('<link') && inlinedStyles) {
     if (html.includes('</head>')) {
-      html = html.replace('</head>', `${inlinedStyles}</head>`);
+      html = html.replace('</head>', () => `${inlinedStyles}</head>`);
     } else if (html.includes('<html>')) {
-      html = html.replace('<html>', `<html><head><meta charset="UTF-8">${inlinedStyles}</head>`);
+      html = html.replace('<html>', () => `<html><head><meta charset="UTF-8">${inlinedStyles}</head>`);
     } else {
       html = `<html><head><meta charset="UTF-8">${inlinedStyles}</head><body>${html}</body></html>`;
     }
   }
 
-  if (!html.includes('<script') && inlinedScripts) {
+  if (!replacedScripts && !html.includes('<script') && inlinedScripts) {
     if (html.includes('</body>')) {
-      html = html.replace('</body>', `${inlinedScripts}</body>`);
+      html = html.replace('</body>', () => `${inlinedScripts}</body>`);
     } else {
       html += inlinedScripts;
     }
@@ -688,7 +696,7 @@ function renderMarkdownPreview(file, iframe) {
           background: var(--bg-primary, #fff);
           max-width: 800px;
           margin: 0 auto;
-          white-space: pre-wrap;
+          word-wrap: break-word;
         }
         h1, h2, h3, h4, h5, h6 {
           margin-top: 1.5em;
@@ -721,7 +729,7 @@ function renderMarkdownPreview(file, iframe) {
         }
       </style>
     </head>
-    <body>${escapeHtml(file.content)}</body>
+    <body>${renderMarkdown(file.content || '')}</body>
     </html>
   `;
   
@@ -741,6 +749,132 @@ function renderMarkdownPreview(file, iframe) {
     console.error('Failed to create blob URL:', err);
     iframe.srcdoc = html;
   }
+}
+
+function renderInlineMarkdown(text) {
+  const codeSpans = [];
+  let output = text.replace(/`([^`]+)`/g, (match, code) => {
+    const token = `\u0000CODE${codeSpans.length}\u0000`;
+    codeSpans.push(`<code>${code}</code>`);
+    return token;
+  });
+
+  output = output.replace(/\[([^\]]+)\]\(([^)]+)\)/g, (match, label, rawUrl) => {
+    const url = rawUrl.trim();
+    if (!/^(https?:\/\/|mailto:|\/|#|\.{1,2}\/)/i.test(url) || /[\s"<>]/.test(url)) {
+      return label;
+    }
+    return `<a href="${url}" rel="noopener noreferrer" target="_blank">${label}</a>`;
+  });
+  output = output.replace(/\*\*([^*]+)\*\*/g, (match, value) => `<strong>${value}</strong>`);
+  output = output.replace(/__([^_]+)__/g, (match, value) => `<strong>${value}</strong>`);
+  output = output.replace(/(^|[^*])\*([^*\n]+)\*/g, (match, prefix, value) => `${prefix}<em>${value}</em>`);
+  output = output.replace(/(^|[^_])_([^_\n]+)_/g, (match, prefix, value) => `${prefix}<em>${value}</em>`);
+  output = output.replace(/~~([^~]+)~~/g, (match, value) => `<del>${value}</del>`);
+
+  output = output.replace(/\u0000CODE(\d+)\u0000/g, (match, index) => codeSpans[Number(index)] || '');
+  return output;
+}
+
+function renderMarkdown(markdown) {
+  const lines = markdown.replace(/\r\n?/g, '\n').split('\n');
+  const html = [];
+  let paragraph = [];
+  let listType = null;
+  let inCodeBlock = false;
+  let codeLines = [];
+
+  const flushParagraph = () => {
+    if (paragraph.length > 0) {
+      html.push(`<p>${renderInlineMarkdown(escapeHtml(paragraph.join('\n'))).replace(/\n/g, '<br>')}</p>`);
+      paragraph = [];
+    }
+  };
+
+  const closeList = () => {
+    if (listType) {
+      html.push(`</${listType}>`);
+      listType = null;
+    }
+  };
+
+  for (const line of lines) {
+    if (inCodeBlock) {
+      if (/^\s*```/.test(line)) {
+        html.push(`<pre><code>${escapeHtml(codeLines.join('\n'))}</code></pre>`);
+        codeLines = [];
+        inCodeBlock = false;
+      } else {
+        codeLines.push(line);
+      }
+      continue;
+    }
+
+    if (/^\s*```/.test(line)) {
+      flushParagraph();
+      closeList();
+      inCodeBlock = true;
+      continue;
+    }
+
+    const trimmed = line.trim();
+
+    if (!trimmed) {
+      flushParagraph();
+      closeList();
+      continue;
+    }
+
+    const headingMatch = /^(#{1,6})\s+(.*)$/.exec(trimmed);
+    if (headingMatch) {
+      flushParagraph();
+      closeList();
+      const level = headingMatch[1].length;
+      html.push(`<h${level}>${renderInlineMarkdown(escapeHtml(headingMatch[2]))}</h${level}>`);
+      continue;
+    }
+
+    if (/^(-{3,}|\*{3,}|_{3,})$/.test(trimmed)) {
+      flushParagraph();
+      closeList();
+      html.push('<hr>');
+      continue;
+    }
+
+    const quoteMatch = /^>\s?(.*)$/.exec(trimmed);
+    if (quoteMatch) {
+      flushParagraph();
+      closeList();
+      html.push(`<blockquote>${renderInlineMarkdown(escapeHtml(quoteMatch[1]))}</blockquote>`);
+      continue;
+    }
+
+    const unorderedMatch = /^[-*+]\s+(.*)$/.exec(trimmed);
+    const orderedMatch = /^\d+[.)]\s+(.*)$/.exec(trimmed);
+    if (unorderedMatch || orderedMatch) {
+      flushParagraph();
+      const nextType = unorderedMatch ? 'ul' : 'ol';
+      if (listType !== nextType) {
+        closeList();
+        listType = nextType;
+        html.push(`<${listType}>`);
+      }
+      const itemText = (unorderedMatch || orderedMatch)[1];
+      html.push(`<li>${renderInlineMarkdown(escapeHtml(itemText))}</li>`);
+      continue;
+    }
+
+    closeList();
+    paragraph.push(trimmed);
+  }
+
+  if (inCodeBlock) {
+    html.push(`<pre><code>${escapeHtml(codeLines.join('\n'))}</code></pre>`);
+  }
+  flushParagraph();
+  closeList();
+
+  return html.join('\n');
 }
 
 function renderImagePreview(file, iframe) {

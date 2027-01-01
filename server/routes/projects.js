@@ -13,9 +13,13 @@ export async function projectRoutes(fastify, options) {
       const sharedProjects = fastify.db.getSharedProjects(request.session.userId);
       const currentUser = fastify.db.getUserById(request.session.userId);
       
+      const stripKey = (p) => {
+        const { encryption_key, ...rest } = p;
+        return rest;
+      };
       const projects = [
-        ...ownProjects.map(p => ({ ...p, isOwner: true, isShared: false, owner_username: currentUser?.username || null })),
-        ...sharedProjects.map(p => ({ ...p, isOwner: false, isShared: true }))
+        ...ownProjects.map(p => ({ ...stripKey(p), isOwner: true, isShared: false, owner_username: currentUser?.username || null })),
+        ...sharedProjects.map(p => ({ ...stripKey(p), isOwner: false, isShared: true }))
       ];
       
       return projects;
@@ -43,12 +47,29 @@ export async function projectRoutes(fastify, options) {
         return reply.code(400).send({ error: `Maximum ${config.limits.maxProjects} projects allowed` });
       }
 
+      if (fastify.db.getProjectByUserIdAndName(request.session.userId, trimmedName)) {
+        return reply.code(409).send({ error: 'Project with this name already exists' });
+      }
+
       const encryptionKey = generateProjectKey();
-      const result = fastify.db.createProject(request.session.userId, trimmedName, encryptionKey);
+      let result;
+      try {
+        result = fastify.db.createProject(request.session.userId, trimmedName, encryptionKey);
+      } catch (createErr) {
+        if (createErr && String(createErr.code || '').startsWith('SQLITE_CONSTRAINT')) {
+          return reply.code(409).send({ error: 'Project with this name already exists' });
+        }
+        throw createErr;
+      }
       const projectId = result.lastInsertRowid;
-      
-      await createProjectStorage(projectId);
-      
+
+      try {
+        await createProjectStorage(projectId);
+      } catch (storageErr) {
+        fastify.db.deleteProject(projectId, request.session.userId);
+        throw storageErr;
+      }
+
       return { id: projectId, name: trimmedName };
     } catch (err) {
       fastify.log.error(err);
@@ -78,6 +99,11 @@ export async function projectRoutes(fastify, options) {
       const result = fastify.db.deleteProject(projectId, request.session.userId);
       if (!result || result.changes === 0) {
         return reply.code(500).send({ error: 'Failed to delete project' });
+      }
+
+      if (fastify.io) {
+        fastify.io.to(`project:${projectId}`).emit('project-deleted', { projectId });
+        fastify.io.in(`project:${projectId}`).socketsLeave(`project:${projectId}`);
       }
 
       return { success: true };

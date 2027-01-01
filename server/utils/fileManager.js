@@ -3,7 +3,7 @@ import path from 'path';
 import { existsSync } from 'fs';
 import { tmpdir } from 'os';
 import { encryptData, decryptData, hashProjectId, hashFileName } from './encryption.js';
-import { compressFile, decompressFile, isMediaFile } from './compression.js';
+import { compressFile, decompressFile, isTextFile } from './compression.js';
 
 const STORAGE_ROOT = process.env.VERCEL
   ? path.join(tmpdir(), 'code-editor-storage')
@@ -22,7 +22,37 @@ const MIME_TYPES = {
   webm: 'video/webm',
   mp3: 'audio/mpeg',
   wav: 'audio/wav',
-  ogg: 'audio/ogg'
+  ogg: 'audio/ogg',
+  opus: 'audio/ogg',
+  ico: 'image/x-icon',
+  bmp: 'image/bmp',
+  avif: 'image/avif',
+  apng: 'image/apng',
+  tiff: 'image/tiff',
+  tif: 'image/tiff',
+  mov: 'video/quicktime',
+  avi: 'video/x-msvideo',
+  mkv: 'video/x-matroska',
+  flac: 'audio/flac',
+  m4a: 'audio/mp4',
+  pdf: 'application/pdf',
+  zip: 'application/zip',
+  gz: 'application/gzip',
+  tar: 'application/x-tar',
+  rar: 'application/vnd.rar',
+  '7z': 'application/x-7z-compressed',
+  woff: 'font/woff',
+  woff2: 'font/woff2',
+  ttf: 'font/ttf',
+  otf: 'font/otf',
+  eot: 'application/vnd.ms-fontobject',
+  wasm: 'application/wasm',
+  doc: 'application/msword',
+  docx: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+  xls: 'application/vnd.ms-excel',
+  xlsx: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+  ppt: 'application/vnd.ms-powerpoint',
+  pptx: 'application/vnd.openxmlformats-officedocument.presentationml.presentation'
 };
 
 async function ensureStorageExists() {
@@ -115,13 +145,21 @@ export async function saveFile(projectId, fileId, fileName, content, projectKey)
     if (content.length > MAX_CONTENT_SIZE) {
       throw new Error('Content too large');
     }
-    if (content.startsWith('data:')) {
-      const parts = content.split(',');
-      if (parts.length !== 2) {
+    if (!isTextFile(fileName) && content.startsWith('data:')) {
+      const commaIndex = content.indexOf(',');
+      if (commaIndex === -1) {
         throw new Error('Invalid data URL');
       }
-      const base64Data = parts[1];
-      buffer = Buffer.from(base64Data, 'base64');
+      const header = content.slice(5, commaIndex);
+      const payload = content.slice(commaIndex + 1);
+      if (header.endsWith(';base64')) {
+        if (!/^[A-Za-z0-9+/]*={0,2}$/.test(payload)) {
+          throw new Error('Invalid base64 data');
+        }
+        buffer = Buffer.from(payload, 'base64');
+      } else {
+        buffer = Buffer.from(decodeURIComponent(payload), 'latin1');
+      }
     } else {
       buffer = Buffer.from(content, 'utf8');
     }
@@ -135,13 +173,7 @@ export async function saveFile(projectId, fileId, fileName, content, projectKey)
     throw new Error('Content too large');
   }
   
-  let compressed;
-  try {
-    compressed = await compressFile(buffer, fileName);
-  } catch (err) {
-    console.warn(`Compression failed for ${fileName}, using original buffer:`, err.message);
-    compressed = buffer;
-  }
+  const compressed = await compressFile(buffer, fileName);
   
   const encrypted = encryptData(compressed, projectKey);
   
@@ -175,18 +207,17 @@ export async function readFile(projectId, fileId, fileName, projectKey, asDataUr
   const decrypted = decryptData(encrypted, projectKey);
   const decompressed = await decompressFile(decrypted, fileName);
   
-  if (asDataUrl && isMediaFile(fileName)) {
+  if (asDataUrl) {
     const ext = fileName.split('.').pop().toLowerCase();
     const mimeType = MIME_TYPES[ext] || 'application/octet-stream';
-    
     const base64 = decompressed.toString('base64');
     return `data:${mimeType};base64,${base64}`;
   }
-  
-  if (isMediaFile(fileName)) {
+
+  if (!isTextFile(fileName)) {
     return decompressed;
   }
-  
+
   return decompressed.toString('utf8');
 }
 

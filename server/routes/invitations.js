@@ -217,7 +217,8 @@ export async function invitationRoutes(fastify, options) {
       }
 
       fastify.db.removeCollaborator(projectId, collaboratorId);
-      
+      fastify.io?.removeUserFromProject?.(projectId, collaboratorId);
+
       const invitations = fastify.db.getInvitationsByProject(projectId);
       const userInvitation = invitations.find(inv => inv.to_user_id === collaboratorId && inv.status === 'accepted');
       
@@ -291,7 +292,8 @@ export async function invitationRoutes(fastify, options) {
       }
 
       fastify.db.removeCollaborator(projectId, userId);
-      
+      fastify.io?.removeUserFromProject?.(projectId, userId);
+
       const invitations = fastify.db.getInvitationsByProject(projectId);
       const userInvitation = invitations.find(inv => inv.to_user_id === userId && inv.status === 'accepted');
       

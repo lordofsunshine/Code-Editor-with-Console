@@ -182,36 +182,37 @@ async function handleSaveProfile() {
   }
 }
 
+const AVATAR_PATTERN = /^data:image\/(jpeg|jpg|png|webp);base64,[A-Za-z0-9+/]+={0,2}$/;
+
+function applyAvatar(element, avatar) {
+  if (!element) return;
+  if (typeof avatar === 'string' && AVATAR_PATTERN.test(avatar)) {
+    element.style.backgroundImage = `url("${avatar}")`;
+    element.textContent = '';
+  } else {
+    element.style.backgroundImage = '';
+  }
+}
+
 function updateUserAvatar(avatar) {
   const userAvatar = document.getElementById('userAvatar');
   const userMenuAvatar = document.getElementById('userMenuAvatar');
-  
-  if (avatar && avatar.startsWith('data:')) {
-    if (userAvatar) {
-      userAvatar.style.backgroundImage = `url(${escapeHtml(avatar)})`;
-      userAvatar.textContent = '';
-    }
-    if (userMenuAvatar) {
-      userMenuAvatar.style.backgroundImage = `url(${escapeHtml(avatar)})`;
-      userMenuAvatar.textContent = '';
-    }
-  } else {
+  applyAvatar(userAvatar, avatar);
+  applyAvatar(userMenuAvatar, avatar);
+  if (userAvatar && !userAvatar.style.backgroundImage) {
     const username = document.getElementById('username')?.textContent || '';
-    if (userAvatar) {
-      userAvatar.style.backgroundImage = '';
-      userAvatar.textContent = username.substring(0, 2).toUpperCase();
-    }
-    if (userMenuAvatar) {
-      userMenuAvatar.style.backgroundImage = '';
-      userMenuAvatar.textContent = username.substring(0, 2).toUpperCase();
-    }
+    userAvatar.textContent = username.substring(0, 2).toUpperCase();
+  }
+  if (userMenuAvatar && !userMenuAvatar.style.backgroundImage) {
+    const username = document.getElementById('username')?.textContent || '';
+    userMenuAvatar.textContent = username.substring(0, 2).toUpperCase();
   }
 }
 
 function updateUsername(username) {
   const usernameEl = document.getElementById('username');
   if (usernameEl) {
-    usernameEl.textContent = escapeHtml(username);
+    usernameEl.textContent = username;
   }
 
   const userAvatar = document.getElementById('userAvatar');
@@ -234,23 +235,14 @@ async function loadUserProfile() {
       const userAvatar = document.getElementById('userAvatar');
       const userMenuAvatar = document.getElementById('userMenuAvatar');
       
-      if (data.avatar && data.avatar.startsWith('data:')) {
-        if (userAvatar) {
-          userAvatar.style.backgroundImage = `url(${escapeHtml(data.avatar)})`;
-          userAvatar.textContent = '';
-        }
-        if (userMenuAvatar) {
-          userMenuAvatar.style.backgroundImage = `url(${escapeHtml(data.avatar)})`;
-          userMenuAvatar.textContent = '';
-        }
-      } else {
-        const username = data.username || '';
-        if (userAvatar && !userAvatar.style.backgroundImage) {
-          userAvatar.textContent = username.substring(0, 2).toUpperCase();
-        }
-        if (userMenuAvatar && !userMenuAvatar.style.backgroundImage) {
-          userMenuAvatar.textContent = username.substring(0, 2).toUpperCase();
-        }
+      applyAvatar(userAvatar, data.avatar);
+      applyAvatar(userMenuAvatar, data.avatar);
+      const username = data.username || '';
+      if (userAvatar && !userAvatar.style.backgroundImage) {
+        userAvatar.textContent = username.substring(0, 2).toUpperCase();
+      }
+      if (userMenuAvatar && !userMenuAvatar.style.backgroundImage) {
+        userMenuAvatar.textContent = username.substring(0, 2).toUpperCase();
       }
     }
   } catch (err) {

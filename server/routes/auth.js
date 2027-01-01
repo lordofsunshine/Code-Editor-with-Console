@@ -1,6 +1,7 @@
 import bcrypt from 'bcrypt';
 import rateLimit from '@fastify/rate-limit';
 import config from '../config.js';
+import crypto from 'crypto';
 import { isValidUsername } from '../utils/request.js';
 
 export async function authRoutes(fastify, options) {
@@ -8,10 +9,13 @@ export async function authRoutes(fastify, options) {
     max: 100,
     timeWindow: '15 minutes',
     cache: 10000,
-    allowList: ['127.0.0.1'],
     skipOnError: false
   });
-  fastify.post('/register', async (request, reply) => {
+  fastify.post('/register', {
+    config: {
+      rateLimit: { max: 20, timeWindow: '15 minutes' }
+    }
+  }, async (request, reply) => {
     try {
       const { username, password } = request.body;
       
@@ -48,7 +52,11 @@ export async function authRoutes(fastify, options) {
     }
   });
 
-  fastify.post('/login', async (request, reply) => {
+  fastify.post('/login', {
+    config: {
+      rateLimit: { max: 20, timeWindow: '15 minutes' }
+    }
+  }, async (request, reply) => {
     try {
       const { username, password } = request.body;
       
@@ -66,9 +74,16 @@ export async function authRoutes(fastify, options) {
         return reply.code(401).send({ error: 'Invalid credentials' });
       }
 
+      await new Promise((resolve, reject) => {
+        request.session.regenerate((err) => {
+          if (err) reject(err);
+          else resolve();
+        });
+      });
       request.session.userId = user.id;
       request.session.username = user.username;
-      
+      request.session.csrfToken = crypto.randomBytes(32).toString('hex');
+
       fastify.db.updateUserLastAccess(user.id);
       
       return { success: true, username: user.username };
@@ -122,19 +137,17 @@ export async function authRoutes(fastify, options) {
         return reply.code(400).send({ error: 'Invalid avatar data' });
       }
 
-      if (!avatar.startsWith('data:image/')) {
-        return reply.code(400).send({ error: 'Invalid image format' });
-      }
-
-      const allowedTypes = ['data:image/jpeg', 'data:image/jpg', 'data:image/png', 'data:image/webp'];
-      const isValidType = allowedTypes.some(type => avatar.startsWith(type));
-      
-      if (!isValidType) {
+      const avatarMatch = /^data:image\/(jpeg|jpg|png|webp);base64,([A-Za-z0-9+/]+={0,2})$/.exec(avatar);
+      if (!avatarMatch) {
         return reply.code(400).send({ error: 'Only JPG, PNG, and WebP images are allowed' });
       }
 
       const maxAvatarSize = config.limits.maxAvatarSize || 5242880;
-      if (avatar.length > maxAvatarSize) {
+      const decodedSize = Buffer.from(avatarMatch[2], 'base64').length;
+      if (decodedSize === 0) {
+        return reply.code(400).send({ error: 'Invalid avatar data' });
+      }
+      if (decodedSize > maxAvatarSize) {
         return reply.code(413).send({ error: `Avatar too large. Maximum ${Math.floor(maxAvatarSize / 1024 / 1024)}MB` });
       }
 

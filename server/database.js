@@ -97,8 +97,6 @@ export class Database {
 
       CREATE INDEX IF NOT EXISTS idx_files_project ON files(project_id);
       CREATE INDEX IF NOT EXISTS idx_projects_user ON projects(user_id);
-      CREATE INDEX IF NOT EXISTS idx_users_last_access ON users(last_accessed_at);
-      CREATE INDEX IF NOT EXISTS idx_projects_last_access ON projects(last_accessed_at);
       CREATE INDEX IF NOT EXISTS idx_collaborators_project ON project_collaborators(project_id);
       CREATE INDEX IF NOT EXISTS idx_collaborators_user ON project_collaborators(user_id);
       CREATE INDEX IF NOT EXISTS idx_invitations_to_user ON invitations(to_user_id);
@@ -117,18 +115,33 @@ export class Database {
 
       CREATE INDEX IF NOT EXISTS idx_chat_messages_project ON chat_messages(project_id);
       CREATE INDEX IF NOT EXISTS idx_chat_messages_created ON chat_messages(created_at);
+
+      CREATE TABLE IF NOT EXISTS sessions (
+        id TEXT PRIMARY KEY,
+        data TEXT NOT NULL,
+        expires_at INTEGER
+      );
     `);
 
     const userColumns = this.db.pragma('table_info(users)');
-    const hasLastAccessed = userColumns.some(col => col.name === 'last_accessed_at');
-    
-    if (!hasLastAccessed) {
-      this.db.exec(`
-        ALTER TABLE users ADD COLUMN last_accessed_at DATETIME DEFAULT CURRENT_TIMESTAMP;
-        ALTER TABLE projects ADD COLUMN last_accessed_at DATETIME DEFAULT CURRENT_TIMESTAMP;
-        CREATE INDEX IF NOT EXISTS idx_users_last_access ON users(last_accessed_at);
-        CREATE INDEX IF NOT EXISTS idx_projects_last_access ON projects(last_accessed_at);
-      `);
+    if (!userColumns.some(col => col.name === 'last_accessed_at')) {
+      this.db.exec('ALTER TABLE users ADD COLUMN last_accessed_at DATETIME');
+      this.db.exec('UPDATE users SET last_accessed_at = CURRENT_TIMESTAMP WHERE last_accessed_at IS NULL');
+    }
+    const projectColumnsCheck = this.db.pragma('table_info(projects)');
+    if (!projectColumnsCheck.some(col => col.name === 'last_accessed_at')) {
+      this.db.exec('ALTER TABLE projects ADD COLUMN last_accessed_at DATETIME');
+      this.db.exec('UPDATE projects SET last_accessed_at = CURRENT_TIMESTAMP WHERE last_accessed_at IS NULL');
+    }
+    this.db.exec(`
+      CREATE INDEX IF NOT EXISTS idx_users_last_access ON users(last_accessed_at);
+      CREATE INDEX IF NOT EXISTS idx_projects_last_access ON projects(last_accessed_at);
+    `);
+
+    try {
+      this.db.exec('CREATE UNIQUE INDEX IF NOT EXISTS idx_projects_user_name ON projects(user_id, name)');
+    } catch (err) {
+      console.warn('Could not create unique project name index:', err.message);
     }
 
     const invitationColumns = this.db.pragma('table_info(invitations)');
@@ -187,7 +200,7 @@ export class Database {
     if (!username || !password || typeof username !== 'string' || typeof password !== 'string') {
       throw new Error('Invalid user data');
     }
-    const stmt = this.db.prepare('INSERT INTO users (username, password) VALUES (?, ?)');
+    const stmt = this.db.prepare('INSERT INTO users (username, password, last_accessed_at) VALUES (?, ?, CURRENT_TIMESTAMP)');
     return stmt.run(username, password);
   }
 
@@ -211,7 +224,7 @@ export class Database {
     if (!Number.isInteger(userId) || userId <= 0 || !name || !encryptionKey) {
       throw new Error('Invalid project data');
     }
-    const stmt = this.db.prepare('INSERT INTO projects (user_id, name, encryption_key) VALUES (?, ?, ?)');
+    const stmt = this.db.prepare('INSERT INTO projects (user_id, name, encryption_key, updated_at, last_accessed_at) VALUES (?, ?, ?, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)');
     return stmt.run(userId, name, encryptionKey);
   }
 
@@ -237,6 +250,14 @@ export class Database {
     }
     const stmt = this.db.prepare('SELECT * FROM projects WHERE id = ?');
     return stmt.get(projectId);
+  }
+
+  getProjectByUserIdAndName(userId, projectName) {
+    if (!Number.isInteger(userId) || userId <= 0 || !projectName || typeof projectName !== 'string') {
+      return null;
+    }
+    const stmt = this.db.prepare('SELECT * FROM projects WHERE user_id = ? AND name = ?');
+    return stmt.get(userId, projectName);
   }
 
   getProjectByUsernameAndName(username, projectName) {
@@ -429,6 +450,92 @@ export class Database {
       WHERE datetime(last_accessed_at) <= datetime('now', ? || ' days')
     `);
     return stmt.run(-Math.abs(daysInactive));
+  }
+
+  getInactiveUsers(daysInactive) {
+    if (!Number.isInteger(daysInactive) || daysInactive <= 0) {
+      return [];
+    }
+    const stmt = this.db.prepare(`
+      SELECT * FROM users
+      WHERE datetime(last_accessed_at) <= datetime('now', ? || ' days')
+    `);
+    return stmt.all(-Math.abs(daysInactive));
+  }
+
+  getActiveCollaborator(projectId, daysInactive) {
+    if (!Number.isInteger(projectId) || projectId <= 0 || !Number.isInteger(daysInactive) || daysInactive <= 0) {
+      return null;
+    }
+    const stmt = this.db.prepare(`
+      SELECT pc.user_id
+      FROM project_collaborators pc
+      JOIN users u ON u.id = pc.user_id
+      WHERE pc.project_id = ?
+        AND datetime(u.last_accessed_at) > datetime('now', ? || ' days')
+      ORDER BY pc.added_at ASC
+      LIMIT 1
+    `);
+    return stmt.get(projectId, -Math.abs(daysInactive));
+  }
+
+  transferProjectOwnership(projectId, newOwnerId) {
+    if (!Number.isInteger(projectId) || projectId <= 0 || !Number.isInteger(newOwnerId) || newOwnerId <= 0) {
+      return;
+    }
+    const transfer = this.db.transaction(() => {
+      this.db.prepare('UPDATE projects SET user_id = ? WHERE id = ?').run(newOwnerId, projectId);
+      this.db.prepare('DELETE FROM project_collaborators WHERE project_id = ? AND user_id = ?').run(projectId, newOwnerId);
+      this.db.prepare("UPDATE invitations SET role = 'editor' WHERE project_id = ? AND to_user_id = ? AND status = 'accepted'").run(projectId, newOwnerId);
+    });
+    transfer();
+  }
+
+  deleteUserById(userId) {
+    if (!Number.isInteger(userId) || userId <= 0) {
+      return { changes: 0 };
+    }
+    return this.db.prepare('DELETE FROM users WHERE id = ?').run(userId);
+  }
+
+  getSession(sessionId) {
+    if (!sessionId || typeof sessionId !== 'string') {
+      return null;
+    }
+    const row = this.db.prepare('SELECT data, expires_at FROM sessions WHERE id = ?').get(sessionId);
+    if (!row) {
+      return null;
+    }
+    if (row.expires_at && row.expires_at <= Date.now()) {
+      this.db.prepare('DELETE FROM sessions WHERE id = ?').run(sessionId);
+      return null;
+    }
+    try {
+      return JSON.parse(row.data);
+    } catch (err) {
+      return null;
+    }
+  }
+
+  saveSession(sessionId, data, expiresAt) {
+    if (!sessionId || typeof sessionId !== 'string' || typeof data !== 'string') {
+      return;
+    }
+    this.db.prepare(`
+      INSERT INTO sessions (id, data, expires_at) VALUES (?, ?, ?)
+      ON CONFLICT(id) DO UPDATE SET data = excluded.data, expires_at = excluded.expires_at
+    `).run(sessionId, data, expiresAt ?? null);
+  }
+
+  deleteSession(sessionId) {
+    if (!sessionId || typeof sessionId !== 'string') {
+      return;
+    }
+    this.db.prepare('DELETE FROM sessions WHERE id = ?').run(sessionId);
+  }
+
+  cleanupExpiredSessions() {
+    return this.db.prepare('DELETE FROM sessions WHERE expires_at IS NOT NULL AND expires_at <= ?').run(Date.now());
   }
 
   deleteInactiveUsers(daysInactive) {
@@ -742,7 +849,15 @@ export class Database {
     const stmt = this.db.prepare(
       'INSERT INTO chat_messages (project_id, user_id, message) VALUES (?, ?, ?)'
     );
-    return stmt.run(projectId, userId, message);
+    const result = stmt.run(projectId, userId, message);
+    this.db.prepare(`
+      DELETE FROM chat_messages
+      WHERE project_id = ?
+        AND id NOT IN (
+          SELECT id FROM chat_messages WHERE project_id = ? ORDER BY id DESC LIMIT 1000
+        )
+    `).run(projectId, projectId);
+    return result;
   }
 
   getChatMessages(projectId, limit = 100) {

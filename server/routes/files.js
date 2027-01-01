@@ -1,7 +1,7 @@
 import config from '../config.js';
 import { normalizeProjectPath, extractFileNameFromPath } from '../utils/path.js';
 import { saveFile, readFile, deleteFile } from '../utils/fileManager.js';
-import { isMediaFile } from '../utils/compression.js';
+import { isMediaFile, isBinaryFile, isTextFile } from '../utils/compression.js';
 import { canWriteProject, parsePositiveIntegerParam, requireAuth } from '../utils/request.js';
 
 export async function fileRoutes(fastify, options) {
@@ -99,7 +99,8 @@ export async function fileRoutes(fastify, options) {
         }
       } else {
         try {
-          content = await readFile(projectId, fileId, file.name, encryptionKey, file.is_media === 1);
+          const asDataUrl = isBinaryFile(file.name) && !isTextFile(file.name);
+          content = await readFile(projectId, fileId, file.name, encryptionKey, asDataUrl);
         } catch (fileErr) {
           if (fileErr.message === 'File not found') {
             content = '';
@@ -163,12 +164,22 @@ export async function fileRoutes(fastify, options) {
         return reply.code(500).send({ error: 'Project encryption key not found' });
       }
 
-      const media = isMediaFile(fileName);
+      const media = isBinaryFile(fileName);
       const result = fastify.db.createFile(projectId, fileName, normalizedPath, language, contentSize, media);
       const fileId = result.lastInsertRowid;
 
-      await saveFile(projectId, fileId, fileName, content, encryptionKey);
-      
+      try {
+        await saveFile(projectId, fileId, fileName, content, encryptionKey);
+      } catch (saveErr) {
+        fastify.db.deleteFile(fileId, projectId);
+        try {
+          await deleteFile(projectId, fileId, encryptionKey);
+        } catch (cleanupErr) {
+          fastify.log.warn('Failed to clean up file storage:', cleanupErr);
+        }
+        throw saveErr;
+      }
+
       fastify.db.updateProjectTimestamp(projectId);
       
       return { 
@@ -183,6 +194,9 @@ export async function fileRoutes(fastify, options) {
       console.error('Error creating file:', err);
       if (err.message.includes('UNIQUE constraint')) {
         return reply.code(409).send({ error: 'File already exists' });
+      }
+      if (err.message === 'Invalid base64 data' || err.message === 'Invalid data URL' || err.message === 'Content too large') {
+        return reply.code(400).send({ error: err.message });
       }
       return reply.code(500).send({ error: 'Failed to create file' });
     }
@@ -211,11 +225,11 @@ export async function fileRoutes(fastify, options) {
       return reply.code(404).send({ error: 'File not found' });
     }
 
-    if (typeof content !== 'string' && !Buffer.isBuffer(content)) {
+    if (typeof content !== 'string') {
       return reply.code(400).send({ error: 'Invalid file content' });
     }
 
-    const contentSize = typeof content === 'string' ? Buffer.byteLength(content, 'utf8') : content.length;
+    const contentSize = Buffer.byteLength(content, 'utf8');
     if (contentSize > config.limits.maxFileSize) {
       return reply.code(413).send({ error: `File content too large. Maximum ${Math.floor(config.limits.maxFileSize / 1024 / 1024)}MB allowed` });
     }

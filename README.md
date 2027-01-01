@@ -1,99 +1,88 @@
-## Code Editor — Modern, Real‑Time Collaboration<br>https://monoforge.org/lordofsunshine/code-editor-with-console
+# Code Editor
 
-| Language | Link |
-|---|---|
-| English | This page |
-| Русский | [README_RU.md](README_RU.md) |
+[Русская версия](README_RU.md)
 
-[![Node.js](https://img.shields.io/badge/Node.js-%E2%89%A518-brightgreen?logo=node.js)](https://nodejs.org)
-[![Fastify](https://img.shields.io/badge/Backend-Fastify-007ec6?logo=fastify)](https://fastify.dev)
-[![Socket.IO](https://img.shields.io/badge/Realtime-Socket.IO-black?logo=socketdotio)](https://socket.io)
-[![Monaco Editor](https://img.shields.io/badge/Editor-Monaco-1f6feb)](https://microsoft.github.io/monaco-editor)
-[![SQLite](https://img.shields.io/badge/DB-better--sqlite3-003b57?logo=sqlite)](https://www.npmjs.com/package/better-sqlite3)
+Web-based code editor built on Monaco, Fastify, Socket.IO and SQLite. Users create projects, edit files in the browser, share projects with other users and chat inside a project.
 
-A lightweight, web‑based code editor with real‑time collaboration, project/file management, and a sleek, distraction‑free UI. Powered by Monaco (the editor behind VS Code), Fastify, and Socket.IO.
+## Features
 
-<img alt="Banner" src="https://i.postimg.cc/7L4GsLkh/image.png">
+- Monaco editor with tabs, per-file models and per-file autosave (1 second delay).
+- File tree with folders, file creation, upload and project download.
+- Sharing: invitations with editor and viewer roles, collaborator removal.
+- Collaborative editing: changes are sent as text deltas over Socket.IO and applied to Monaco models.
+- Preview for HTML (with local CSS and JS inlined), CSS, JavaScript, Markdown, SVG, images, audio and video.
+- Project chat with message history and server-side rate limit.
+- Binary files are stored as base64 data URLs and shown in a media viewer.
+- User profiles with avatar upload.
+- Server-side limits: 6 projects per user, 32 files per project, 50 MB per file, 5 MB per avatar.
+- Cleanup task for inactive users and projects (90 days by default).
 
-- **Real‑time collaboration**: live edits, remote cursor position, presence, and project chat.
-- **Project & file management**: create, upload, delete, and organize assets with nested folder support.
-- **Project chat**: real-time messaging for collaborators with automatic cleanup and message history.
-- **Invitations**: bring teammates into a project (default limit: up to 2 collaborators).
-- **Live preview**: instant preview for HTML/CSS/JS, Markdown, SVG, images, audio, and video.
-- **Modern UX**: dark/light themes, status bar, tabs, keyboard shortcuts, smooth animations.
-- **Security**: sessions with httpOnly cookies, CSRF token checks, protective headers, rate limiting.
+## Requirements
 
-## Security Updates
+- Node.js 18 or newer (tested on Node 26).
+- Build tools for native modules `bcrypt` and `better-sqlite3` if prebuilt binaries are unavailable.
 
-1. **Safer editor preview**
-   Removed `allow-same-origin` from the sandboxed preview iframe in `public/editor.html`. This makes the preview area more isolated and safer.
-
-2. **Safer content search**
-   Content search now has limits for file size, total search budget, number of files, and number of results. This helps protect the service from heavy or abusive searches.
-
-3. **Preview instead of full content**
-   Search results now return only a small preview fragment instead of the full file content. This makes search faster, lighter, and safer.
-
-4. **File migration lock**
-   Added a per-file lock when moving stored database content to disk. This helps prevent conflicts when the same file is processed at the same time.
-
-5. **Improved HTML escaping**
-   Updated HTML escaping in client-side scripts across preview, file tree, chat, search, editor, auth, collaboration, warnings, user menu, and what’s new pages.
-
-6. **Stronger text escaping rules**
-   User-facing text now escapes `&`, `<`, `>`, `"`, and `'`. This reduces the risk of unsafe HTML being rendered in the interface.
-
-Latest updates and improvements:
-
-- **Content search fixes**: File-content search now works with storage-backed files and handles legacy databases safely
-- **Legacy encryption resilience**: Missing project encryption keys are generated on demand and migrated file contents are cleaned up
-- **Realtime permission hardening**: Viewers can no longer emit edit/create/delete socket events, with stronger payload validation
-- **Secure file storage**: Migrated to encrypted file system with AES-256-GCM encryption and automatic compression
-- **Expanded limits**: Up to 6 projects, 32 files per project, 50MB files, 5MB avatars
-- **User profile panel**: Manage avatar and username from sidebar
-- **Session persistence**: Username remembered for one week
-- **What's New block**: Dynamic updates section on welcome screen
-- **Local time in chat**: Messages display user's local timezone
-- **UI animations**: Smooth transitions for preview panel, modals, and sidebar buttons
-- **Improved error handling**: Better file compression with fallback mechanisms
-- **Increased rate limits**: 100 requests per 15 minutes
-
-### Quick Start
-
-- **Requirements**: Node.js 18+
+## Installation
 
 ```bash
 npm install
-npm run start   # production mode
-# or
-npm run dev     # auto-reload during development
+npm run start
 ```
 
-Open `http://localhost:3000`:
-- Landing page at `/`
-- Auth flow at `/auth`
-- Editor at `/editor` (requires session)
+Development mode with automatic restarts:
 
-### How It Works
+```bash
+npm run dev
+```
 
-- **Frontend**: Monaco Editor with a split view and integrated preview panel. The preview securely renders content via an iframe and Blob URLs; HTML pages are auto‑stitched with in‑memory CSS/JS for instant feedback.
-- **Collaboration**: Socket.IO rooms per project. Events include file changes, file create/delete, cursor updates, and collaborator presence.
-- **Backend**: Fastify serves static assets and JSON APIs (`/api/auth`, `/api/projects`, `/api/files`, `/api/invitations`, `/api/warnings`). Sessions and CSRF are enforced for mutating requests.
-- **Storage**: `better-sqlite3` for a simple, fast embedded database. Scheduled cleanup tasks remove stale data.
+The server listens on `http://localhost:3000`. Routes:
 
-### Configuration
+- `/` — landing page
+- `/auth` — registration and login
+- `/editor` — editor, requires an active session
 
-- The server runs on port `3000` by default.
-- `SESSION_SECRET` (optional): provide your own secret for session signing.
-- Defaults are sensible; no extra setup is required for local development.
+## Configuration
 
-### Security & Responsible Disclosure
+Environment variables:
 
-If you discover a security vulnerability, **don’t stay silent — please report it!**
-- Open an issue in this repository with the “security” label, or
-- Contact the maintainers privately if sensitive details are involved.
+| Variable | Default | Purpose |
+|---|---|---|
+| `PORT` | `3000` | HTTP port |
+| `NODE_ENV` | unset | `production` enables request logging and secure cookies |
+| `SESSION_SECRET` | generated | Secret used to sign session cookies. Without it, the server generates a secret and stores it in `data/.session-secret` |
+| `COOKIE_SECURE` | `false` | Set to `true` to send the session cookie only over HTTPS |
+| `TRUST_PROXY` | `false` | Set to `true` when running behind a reverse proxy |
 
-We appreciate responsible disclosure and will respond promptly.
+`config.json` in the project root overrides the defaults in `server/config.js`:
 
-— Happy coding!
+- `limits.maxProjects`, `limits.maxFilesPerProject`, `limits.maxFileSize`, `limits.maxAvatarSize`
+- `features.enablePreview`, `features.autoSave`, `features.autoSaveDelay`
+- `cleanup.inactiveDays`, `cleanup.warningDays`, `cleanup.enableAutoCleanup`
 
+## Storage
+
+- `data/editor.db` — SQLite database: users, projects, file metadata, collaborators, invitations, chat messages and server sessions.
+- `storage/projects/<projectId>/` — encrypted and compressed file contents.
+- File contents are encrypted with AES-256-GCM. New projects use HKDF key derivation from the project key; files created before this change fall back to PBKDF2.
+
+## Architecture
+
+- **Frontend** (`public/`) — Monaco editor and plain ES modules. The preview renders into a sandboxed iframe through Blob URLs.
+- **Backend** (`server/`) — Fastify routes under `/api/auth`, `/api/projects`, `/api/files`, `/api/invitations`, `/api/warnings`, `/api/settings`, `/api/search`, `/api/chat`.
+- **Realtime** (`server/socket.js`) — Socket.IO. Each project is a room. Socket connections are authenticated with the signed `sessionId` cookie; client-supplied user data is ignored. Viewers cannot send edit, create or delete events.
+- **Sessions** — stored in the `sessions` table, so login survives server restarts. Logout removes the session record.
+- **CSRF** — all state-changing `/api/*` requests require the `X-CSRF-Token` header matching the session token.
+- **Search** — file list and content search have limits on file size, number of files and number of results.
+
+## Vercel Deployment
+
+The `api/` folder contains a serverless entry point. On Vercel the app uses `/tmp`, which is ephemeral, and server-side WebSocket connections and cron cleanup are not available. Collaboration, chat and automatic cleanup will not work in that environment.
+
+## Known Limitations
+
+- Old binary files compressed with the previous Brotli layout cannot be read by the current decompression code.
+- There is no conflict resolution for simultaneous edits to the same region; clients apply received deltas in arrival order.
+
+## License
+
+See `LICENSE`.

@@ -1,15 +1,81 @@
 import { Server } from 'socket.io';
 import { WRITE_ROLES, parsePositiveInteger } from './utils/request.js';
 
-export function initSocket(server, db) {
+const SESSION_PREFIX = '@fastify/session:v1.';
+const SESSION_METADATA_KEY = '__fastifySessionMetadata';
+const MAX_CONTENT_SIZE = 10 * 1024 * 1024;
+
+function parseCookies(header) {
+  const cookies = {};
+  if (!header || typeof header !== 'string') {
+    return cookies;
+  }
+  for (const part of header.split(';')) {
+    const index = part.indexOf('=');
+    if (index === -1) {
+      continue;
+    }
+    const name = part.slice(0, index).trim();
+    const value = part.slice(index + 1).trim();
+    if (name) {
+      try {
+        cookies[name] = decodeURIComponent(value);
+      } catch (err) {
+        cookies[name] = value;
+      }
+    }
+  }
+  return cookies;
+}
+
+function decodeSessionValue(value) {
+  if (typeof value !== 'string' || !value.startsWith(SESSION_PREFIX)) {
+    return null;
+  }
+  try {
+    const decoded = JSON.parse(Buffer.from(value.slice(SESSION_PREFIX.length), 'base64url').toString('utf8'));
+    if (Array.isArray(decoded) && decoded.length === 2 && typeof decoded[0] === 'string' && typeof decoded[1] === 'string') {
+      return { sessionStoreId: decoded[0], sessionId: decoded[1] };
+    }
+  } catch (err) {
+    return null;
+  }
+  return null;
+}
+
+function validateChanges(changes) {
+  if (!Array.isArray(changes) || changes.length === 0 || changes.length > 200) {
+    return null;
+  }
+  const result = [];
+  let totalTextLength = 0;
+  for (const change of changes) {
+    if (!change || typeof change !== 'object') {
+      return null;
+    }
+    const { rangeOffset, rangeLength, text } = change;
+    if (!Number.isInteger(rangeOffset) || rangeOffset < 0 || rangeOffset > MAX_CONTENT_SIZE) {
+      return null;
+    }
+    if (!Number.isInteger(rangeLength) || rangeLength < 0 || rangeLength > MAX_CONTENT_SIZE) {
+      return null;
+    }
+    if (typeof text !== 'string' || text.length > MAX_CONTENT_SIZE) {
+      return null;
+    }
+    totalTextLength += text.length;
+    if (totalTextLength > MAX_CONTENT_SIZE) {
+      return null;
+    }
+    result.push({ rangeOffset, rangeLength, text });
+  }
+  return result;
+}
+
+export function initSocket(server, db, { signer, sessionStore }) {
   const io = new Server(server, {
-    cors: {
-      origin: true,
-      credentials: true,
-      methods: ['GET', 'POST']
-    },
     transports: ['websocket', 'polling'],
-    allowEIO3: true,
+    allowEIO3: false,
     pingTimeout: 60000,
     pingInterval: 25000
   });
@@ -24,28 +90,46 @@ export function initSocket(server, db) {
   };
   const canWrite = (projectId, userId) => WRITE_ROLES.has(db.getUserRole(projectId, userId));
 
-  io.use(async (socket, next) => {
+  io.use((socket, next) => {
     try {
-      const userId = socket.handshake.auth?.userId;
-      const username = socket.handshake.auth?.username;
-
-      if (!userId || !username || typeof username !== 'string') {
+      const cookies = parseCookies(socket.handshake.headers?.cookie);
+      const rawCookie = cookies.sessionId;
+      if (!rawCookie || !signer) {
         return next(new Error('Authentication error'));
       }
-
-      const normalizedUserId = parsePositiveInteger(userId);
-      if (!normalizedUserId || username.length > 100) {
+      const unsigned = signer.unsign(rawCookie);
+      if (!unsigned || unsigned.valid === false || typeof unsigned.value !== 'string') {
         return next(new Error('Authentication error'));
       }
-
-      const user = db.getUserById(normalizedUserId);
-      if (!user || user.username !== username) {
+      const decoded = decodeSessionValue(unsigned.value);
+      if (!decoded || typeof sessionStore?.get !== 'function') {
         return next(new Error('Authentication error'));
       }
-
-      socket.userId = user.id;
-      socket.username = user.username;
-      next();
+      sessionStore.get(decoded.sessionStoreId, (err, session) => {
+        if (err || !session) {
+          return next(new Error('Authentication error'));
+        }
+        const generation = session[SESSION_METADATA_KEY]?.generation ?? decoded.sessionStoreId;
+        if (generation !== decoded.sessionId) {
+          return next(new Error('Authentication error'));
+        }
+        const expires = session.cookie?.expires;
+        if (expires && new Date(expires).getTime() <= Date.now()) {
+          return next(new Error('Authentication error'));
+        }
+        const userId = parsePositiveInteger(session.userId);
+        if (!userId) {
+          return next(new Error('Authentication error'));
+        }
+        const user = db.getUserById(userId);
+        if (!user) {
+          return next(new Error('Authentication error'));
+        }
+        socket.userId = user.id;
+        socket.username = user.username;
+        socket.data.activeRooms = new Set();
+        next();
+      });
     } catch (error) {
       return next(new Error('Authentication error'));
     }
@@ -57,7 +141,6 @@ export function initSocket(server, db) {
     if (!projectRooms.has(projectId)) {
       projectRooms.set(projectId, new Map());
     }
-
     const users = projectRooms.get(projectId);
     users.set(userId, (users.get(userId) || 0) + 1);
   };
@@ -67,14 +150,12 @@ export function initSocket(server, db) {
     if (!users) {
       return;
     }
-
     const count = users.get(userId) || 0;
     if (count <= 1) {
       users.delete(userId);
     } else {
       users.set(userId, count - 1);
     }
-
     if (users.size === 0) {
       projectRooms.delete(projectId);
     }
@@ -89,9 +170,29 @@ export function initSocket(server, db) {
     });
   };
 
-  io.on('connection', (socket) => {
-    const activeRooms = new Set();
+  const leaveSocketFromProject = (socket, projectId) => {
+    if (!socket.data.activeRooms?.has(projectId)) {
+      return;
+    }
+    socket.leave(`project:${projectId}`);
+    socket.data.activeRooms.delete(projectId);
+    removeProjectUser(projectId, socket.userId);
+    emitCollaboratorsUpdate(projectId);
+  };
 
+  io.removeUserFromProject = (projectId, userId) => {
+    const normalizedProjectId = parsePositiveInteger(projectId);
+    if (!normalizedProjectId) {
+      return;
+    }
+    for (const socket of io.sockets.sockets.values()) {
+      if (socket.userId === userId) {
+        leaveSocketFromProject(socket, normalizedProjectId);
+      }
+    }
+  };
+
+  io.on('connection', (socket) => {
     socket.on('join-project', (projectId) => {
       const normalizedProjectId = getProjectId(projectId);
       if (!normalizedProjectId) {
@@ -106,13 +207,12 @@ export function initSocket(server, db) {
 
       socket.join(`project:${normalizedProjectId}`);
 
-      if (!activeRooms.has(normalizedProjectId)) {
-        activeRooms.add(normalizedProjectId);
+      if (!socket.data.activeRooms.has(normalizedProjectId)) {
+        socket.data.activeRooms.add(normalizedProjectId);
         addProjectUser(normalizedProjectId, socket.userId);
       }
 
       emitCollaboratorsUpdate(normalizedProjectId);
-
       socket.emit('joined-project', { projectId: normalizedProjectId });
     });
 
@@ -121,16 +221,15 @@ export function initSocket(server, db) {
       if (!normalizedProjectId) {
         return;
       }
-
-      socket.leave(`project:${normalizedProjectId}`);
-
-      if (activeRooms.delete(normalizedProjectId)) {
-        removeProjectUser(normalizedProjectId, socket.userId);
-        emitCollaboratorsUpdate(normalizedProjectId);
-      }
+      leaveSocketFromProject(socket, normalizedProjectId);
     });
 
-    socket.on('file-change', ({ projectId, fileId, content, cursorPosition, isTyping }) => {
+    socket.on('file-change', (payload) => {
+      if (!payload || typeof payload !== 'object') {
+        socket.emit('error', { message: 'Invalid data' });
+        return;
+      }
+      const { projectId, fileId, changes, cursorPosition, isTyping } = payload;
       const ids = getProjectFileIds(projectId, fileId);
       if (!ids) {
         socket.emit('error', { message: 'Invalid data' });
@@ -147,22 +246,28 @@ export function initSocket(server, db) {
         return;
       }
 
-      if (typeof content !== 'string' || content.length > 10485760) {
+      const validatedChanges = validateChanges(changes);
+      if (!validatedChanges) {
         socket.emit('error', { message: 'Invalid content' });
         return;
       }
 
       socket.to(`project:${ids.projectId}`).emit('file-updated', {
         fileId: ids.fileId,
-        content,
+        changes: validatedChanges,
         userId: socket.userId,
         username: socket.username,
-        cursorPosition,
+        cursorPosition: cursorPosition && typeof cursorPosition === 'object' ? cursorPosition : null,
         isTyping: !!isTyping
       });
     });
 
-    socket.on('file-created', ({ projectId, file }) => {
+    socket.on('file-created', (payload) => {
+      if (!payload || typeof payload !== 'object') {
+        socket.emit('error', { message: 'Invalid data' });
+        return;
+      }
+      const { projectId, file } = payload;
       const normalizedProjectId = getProjectId(projectId);
       if (!normalizedProjectId) {
         socket.emit('error', { message: 'Invalid data' });
@@ -179,7 +284,7 @@ export function initSocket(server, db) {
         return;
       }
 
-      if (!file || typeof file !== 'object' || typeof file.name !== 'string' || file.name.length > 255) {
+      if (!file || typeof file !== 'object' || typeof file.name !== 'string' || file.name.length > 255 || typeof file.path !== 'string' || file.path.length > 500) {
         socket.emit('error', { message: 'Invalid file data' });
         return;
       }
@@ -191,7 +296,12 @@ export function initSocket(server, db) {
       });
     });
 
-    socket.on('file-deleted', ({ projectId, fileId }) => {
+    socket.on('file-deleted', (payload) => {
+      if (!payload || typeof payload !== 'object') {
+        socket.emit('error', { message: 'Invalid data' });
+        return;
+      }
+      const { projectId, fileId } = payload;
       const ids = getProjectFileIds(projectId, fileId);
       if (!ids) {
         socket.emit('error', { message: 'Invalid data' });
@@ -215,7 +325,11 @@ export function initSocket(server, db) {
       });
     });
 
-    socket.on('cursor-move', ({ projectId, fileId, position }) => {
+    socket.on('cursor-move', (payload) => {
+      if (!payload || typeof payload !== 'object') {
+        return;
+      }
+      const { projectId, fileId, position } = payload;
       const ids = getProjectFileIds(projectId, fileId);
       if (!ids) {
         return;
@@ -234,13 +348,11 @@ export function initSocket(server, db) {
     });
 
     socket.on('disconnect', () => {
-      activeRooms.forEach((projectId) => {
-        removeProjectUser(projectId, socket.userId);
-        emitCollaboratorsUpdate(projectId);
-      });
+      for (const projectId of Array.from(socket.data.activeRooms || [])) {
+        leaveSocketFromProject(socket, projectId);
+      }
     });
   });
 
   return io;
 }
-

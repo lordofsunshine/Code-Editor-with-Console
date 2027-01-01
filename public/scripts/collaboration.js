@@ -6,20 +6,14 @@ let currentProjectId = null;
 let pendingInvitations = [];
 
 export function initCollaboration() {
-  const userId = window.editorState?.userId;
-  const username = window.editorState?.username;
-
-  if (!userId || !username) {
+  if (!window.editorState?.userId || !window.editorState?.username) {
     console.error('User not authenticated');
     return;
   }
 
   socket = io({
-    transports: ['websocket', 'polling'],
-    auth: {
-      userId: userId,
-      username: username
-    }
+    withCredentials: true,
+    transports: ['websocket', 'polling']
   });
 
   socket.on('connect', () => {
@@ -39,27 +33,36 @@ export function initCollaboration() {
     loadPendingInvitations();
   });
 
-  socket.on('kicked-from-project', ({ projectId, projectName, reason }) => {
+  socket.on('kicked-from-project', ({ projectId, projectName }) => {
     showToast(`You have been removed from project "${projectName}"`, 'error');
-    
+    if (socket && socket.connected) {
+      socket.emit('leave-project', projectId);
+    }
+
     if (currentProjectId === projectId) {
+      currentProjectId = null;
+      if (window.clearEditor) {
+        window.clearEditor();
+      }
       setTimeout(() => {
-        window.location.reload();
-      }, 2000);
-    } else {
+        window.location.href = '/editor';
+      }, 1500);
+    } else if (window.reloadProjects) {
       setTimeout(() => {
-        if (window.loadProjects) {
-          window.loadProjects();
-        }
+        window.reloadProjects();
       }, 1000);
     }
   });
 
-  socket.on('file-updated', ({ fileId, content, username, isTyping }) => {
+  socket.on('project-deleted', ({ projectId }) => {
+    if (currentProjectId === projectId && window.clearEditor) {
+      window.clearEditor();
+    }
+  });
+
+  socket.on('file-updated', ({ fileId, changes, username }) => {
     if (window.onFileUpdatedByOther) {
-      setTimeout(() => {
-        window.onFileUpdatedByOther(fileId, content, username, isTyping);
-      }, 50);
+      window.onFileUpdatedByOther(fileId, changes, username);
     }
   });
 
@@ -111,9 +114,9 @@ export function leaveProject(projectId) {
   currentProjectId = null;
 }
 
-export function emitFileChange(projectId, fileId, content, cursorPosition, isTyping = false) {
+export function emitFileChange(projectId, fileId, changes, cursorPosition, isTyping = false) {
   if (socket && socket.connected) {
-    socket.emit('file-change', { projectId, fileId, content, cursorPosition, isTyping });
+    socket.emit('file-change', { projectId, fileId, changes, cursorPosition, isTyping });
   }
 }
 

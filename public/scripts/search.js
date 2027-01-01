@@ -69,10 +69,6 @@ function createSearchModal() {
   });
 
   document.addEventListener('keydown', (e) => {
-    if ((e.ctrlKey || e.metaKey) && e.key === 'f') {
-      e.preventDefault();
-      showSearch();
-    }
     if (e.key === 'Escape' && searchModal.classList.contains('active')) {
       hideSearch();
     }

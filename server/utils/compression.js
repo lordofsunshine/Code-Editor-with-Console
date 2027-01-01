@@ -1,19 +1,37 @@
-import sharp from 'sharp';
 import { promisify } from 'util';
 import zlib from 'zlib';
 
 const brotli = promisify(zlib.brotliCompress);
 const unbrotli = promisify(zlib.brotliDecompress);
 
-const IMAGE_EXTENSIONS = ['jpg', 'jpeg', 'png', 'webp', 'gif', 'bmp', 'tiff'];
-const VIDEO_EXTENSIONS = ['mp4', 'webm', 'mov', 'avi', 'mkv'];
-const AUDIO_EXTENSIONS = ['mp3', 'wav', 'ogg', 'flac', 'm4a'];
-const MAX_BUFFER_SIZE = 50 * 1024 * 1024;
-const MAX_IMAGE_DIMENSION = 4096;
-const IMAGE_QUALITY = 85;
+const IMAGE_EXTENSIONS = ['jpg', 'jpeg', 'png', 'webp', 'gif', 'bmp', 'tiff', 'tif', 'svg', 'ico', 'avif', 'apng'];
+const VIDEO_EXTENSIONS = ['mp4', 'webm', 'mov', 'avi', 'mkv', 'm4v', 'ogv'];
+const AUDIO_EXTENSIONS = ['mp3', 'wav', 'ogg', 'flac', 'm4a', 'aac', 'opus'];
+const TEXT_EXTENSIONS = new Set([
+  'txt', 'text', 'md', 'markdown', 'rst', 'adoc', 'tex', 'bib',
+  'html', 'htm', 'xhtml', 'css', 'scss', 'sass', 'less', 'styl',
+  'js', 'mjs', 'cjs', 'jsx', 'ts', 'tsx', 'json', 'jsonc', 'json5', 'map',
+  'xml', 'xsl', 'xslt', 'svg', 'yml', 'yaml', 'toml', 'ini', 'conf', 'cfg',
+  'env', 'properties', 'csv', 'tsv', 'log', 'sql', 'graphql', 'gql',
+  'sh', 'bash', 'zsh', 'fish', 'bat', 'cmd', 'ps1', 'psd1', 'psm1',
+  'py', 'pyw', 'rb', 'php', 'java', 'kt', 'kts', 'gradle', 'groovy', 'scala',
+  'c', 'h', 'cpp', 'cc', 'cxx', 'hpp', 'hh', 'cs', 'go', 'rs', 'swift', 'dart',
+  'lua', 'pl', 'pm', 'r', 'vue', 'svelte', 'astro', 'coffee', 'pug', 'haml',
+  'proto', 'thrift', 'tf', 'hcl', 'nix', 'ex', 'exs', 'erl', 'hs', 'ml', 'clj',
+  'dockerfile', 'makefile', 'cmake', 'gitignore', 'gitattributes', 'editorconfig',
+  'npmrc', 'lock', 'license', 'readme', 'changelog', 'authors', 'notice'
+]);
+const MAX_CONTENT_SIZE = 50 * 1024 * 1024;
 
 function getFileExtension(filename) {
-  return filename.split('.').pop().toLowerCase();
+  if (!filename || typeof filename !== 'string') {
+    return '';
+  }
+  const base = filename.split('/').pop().split('\\').pop();
+  if (!base.includes('.')) {
+    return '';
+  }
+  return base.split('.').pop().toLowerCase();
 }
 
 export function isImage(filename) {
@@ -32,87 +50,22 @@ export function isMediaFile(filename) {
   return isImage(filename) || isVideo(filename) || isAudio(filename);
 }
 
-export async function compressImage(buffer, extension) {
-  try {
-    if (!Buffer.isBuffer(buffer) || buffer.length === 0) {
-      return buffer;
-    }
-
-    if (buffer.length > MAX_BUFFER_SIZE) {
-      throw new Error('Image too large');
-    }
-
-    const image = sharp(buffer);
-    const metadata = await image.metadata().catch(() => null);
-    
-    if (!metadata || !metadata.format || metadata.format === 'unknown') {
-      return buffer;
-    }
-    
-    const supportedFormats = ['png', 'jpeg', 'jpg', 'webp', 'gif', 'svg'];
-    if (!supportedFormats.includes(metadata.format)) {
-      return buffer;
-    }
-    
-    if (extension === 'gif' && metadata.format === 'gif') {
-      return buffer;
-    }
-    
-    if (extension === 'svg' && metadata.format === 'svg') {
-      return buffer;
-    }
-    
-    let compressed;
-    
-    if (extension === 'png' && (metadata.format === 'png' || metadata.format === 'jpeg')) {
-      compressed = await image
-        .png({ quality: IMAGE_QUALITY, compressionLevel: 9 })
-        .toBuffer();
-    } else if ((extension === 'jpg' || extension === 'jpeg') && (metadata.format === 'jpeg' || metadata.format === 'jpg')) {
-      compressed = await image
-        .jpeg({ quality: IMAGE_QUALITY, progressive: true, mozjpeg: true })
-        .toBuffer();
-    } else if (extension === 'webp' && (metadata.format === 'webp' || metadata.format === 'jpeg' || metadata.format === 'png')) {
-      compressed = await image
-        .webp({ quality: IMAGE_QUALITY })
-        .toBuffer();
-    } else {
-      return buffer;
-    }
-    
-    if (metadata.width > MAX_IMAGE_DIMENSION || metadata.height > MAX_IMAGE_DIMENSION) {
-      compressed = await sharp(compressed)
-        .resize(MAX_IMAGE_DIMENSION, MAX_IMAGE_DIMENSION, { fit: 'inside', withoutEnlargement: true })
-        .toBuffer();
-    }
-    
-    return compressed;
-  } catch (err) {
-    console.warn(`Failed to compress image ${extension}:`, err.message);
-    return buffer;
+export function isTextFile(filename) {
+  if (!filename || typeof filename !== 'string') {
+    return false;
   }
+  const base = filename.split('/').pop().split('\\').pop();
+  if (!base) {
+    return false;
+  }
+  if (!base.includes('.')) {
+    return true;
+  }
+  return TEXT_EXTENSIONS.has(getFileExtension(filename));
 }
 
-export async function compressText(buffer) {
-  if (!Buffer.isBuffer(buffer)) {
-    throw new Error('Buffer required for compression');
-  }
-  if (buffer.length > MAX_BUFFER_SIZE) {
-    throw new Error('Content too large');
-  }
-  return await brotli(buffer, {
-    params: {
-      [zlib.constants.BROTLI_PARAM_QUALITY]: 11,
-      [zlib.constants.BROTLI_PARAM_SIZE_HINT]: buffer.length
-    }
-  });
-}
-
-export async function decompressText(buffer) {
-  if (!Buffer.isBuffer(buffer)) {
-    throw new Error('Buffer required for decompression');
-  }
-  return await unbrotli(buffer);
+export function isBinaryFile(filename) {
+  return !isTextFile(filename);
 }
 
 export async function compressFile(buffer, filename) {
@@ -122,23 +75,18 @@ export async function compressFile(buffer, filename) {
   if (!filename || typeof filename !== 'string') {
     throw new Error('Valid filename required');
   }
-
-  const ext = getFileExtension(filename);
-  
-  if (isImage(filename)) {
-    try {
-      return await compressImage(buffer, ext);
-    } catch (err) {
-      console.warn(`Failed to compress image ${filename}:`, err.message);
-      return buffer;
-    }
-  }
-  
-  if (isVideo(filename) || isAudio(filename)) {
+  if (!isTextFile(filename)) {
     return buffer;
   }
-  
-  return await compressText(buffer);
+  if (buffer.length > MAX_CONTENT_SIZE) {
+    throw new Error('Content too large');
+  }
+  return await brotli(buffer, {
+    params: {
+      [zlib.constants.BROTLI_PARAM_QUALITY]: 4,
+      [zlib.constants.BROTLI_PARAM_SIZE_HINT]: buffer.length
+    }
+  });
 }
 
 export async function decompressFile(buffer, filename) {
@@ -148,11 +96,8 @@ export async function decompressFile(buffer, filename) {
   if (!filename || typeof filename !== 'string') {
     throw new Error('Valid filename required');
   }
-
-  if (isImage(filename) || isVideo(filename) || isAudio(filename)) {
+  if (!isTextFile(filename)) {
     return buffer;
   }
-  
-  return await decompressText(buffer);
+  return await unbrotli(buffer);
 }
-

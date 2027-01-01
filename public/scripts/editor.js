@@ -11,9 +11,38 @@ let editor;
 let currentProject = null;
 let currentFile = null;
 let openTabs = [];
-let saveTimeout = null;
-let isUpdatingFromRemote = false;
+let isUpdatingFromRemote = 0;
 let fileTreeController = null;
+const fileModels = new Map();
+const modelFileIds = new WeakMap();
+const saveTimers = new Map();
+const saveVersions = new Map();
+const AVATAR_PATTERN = /^data:image\/(jpeg|jpg|png|webp);base64,[A-Za-z0-9+/]+={0,2}$/;
+const TEXT_EXTENSIONS = new Set([
+  'txt', 'text', 'md', 'markdown', 'rst', 'adoc', 'tex', 'bib',
+  'html', 'htm', 'xhtml', 'css', 'scss', 'sass', 'less', 'styl',
+  'js', 'mjs', 'cjs', 'jsx', 'ts', 'tsx', 'json', 'jsonc', 'json5', 'map',
+  'xml', 'xsl', 'xslt', 'svg', 'yml', 'yaml', 'toml', 'ini', 'conf', 'cfg',
+  'env', 'properties', 'csv', 'tsv', 'log', 'sql', 'graphql', 'gql',
+  'sh', 'bash', 'zsh', 'fish', 'bat', 'cmd', 'ps1', 'psd1', 'psm1',
+  'py', 'pyw', 'rb', 'php', 'java', 'kt', 'kts', 'gradle', 'groovy', 'scala',
+  'c', 'h', 'cpp', 'cc', 'cxx', 'hpp', 'hh', 'cs', 'go', 'rs', 'swift', 'dart',
+  'lua', 'pl', 'pm', 'r', 'vue', 'svelte', 'astro', 'coffee', 'pug', 'haml',
+  'proto', 'thrift', 'tf', 'hcl', 'nix', 'ex', 'exs', 'erl', 'hs', 'ml', 'clj',
+  'dockerfile', 'makefile', 'cmake', 'gitignore', 'gitattributes', 'editorconfig',
+  'npmrc', 'lock', 'license', 'readme', 'changelog', 'authors', 'notice'
+]);
+const IMAGE_EXTS = ['jpg', 'jpeg', 'png', 'gif', 'webp', 'ico', 'bmp', 'avif', 'apng', 'tiff', 'tif'];
+const VIDEO_EXTS = ['mp4', 'webm', 'mov', 'avi', 'mkv', 'm4v', 'ogv'];
+const AUDIO_EXTS = ['mp3', 'wav', 'ogg', 'flac', 'm4a', 'aac', 'opus'];
+const BINARY_EXTS = ['zip', 'gz', 'tar', 'rar', '7z', 'pdf', 'ttf', 'otf', 'woff', 'woff2', 'eot', 'wasm', 'doc', 'docx', 'xls', 'xlsx', 'ppt', 'pptx', 'exe', 'dll', 'bin', 'class', 'jar', 'psd'];
+
+function isTextFileName(name) {
+  if (!name || typeof name !== 'string') return false;
+  const base = name.split('/').pop();
+  if (!base.includes('.')) return true;
+  return TEXT_EXTENSIONS.has(base.split('.').pop().toLowerCase());
+}
 
 function normalizePathInput(value) {
   if (typeof value !== 'string') {
@@ -121,23 +150,30 @@ function initEditor() {
     }
   });
 
-  let lastContentLength = 0;
-
-  editor.onDidChangeModelContent(() => {
-    if (currentFile && !isUpdatingFromRemote && editor) {
-      clearTimeout(saveTimeout);
-      saveTimeout = setTimeout(() => {
-        saveFile();
-        updatePreview();
-        
-        if (currentProject && editor) {
-          const content = editor.getValue();
-          const position = editor.getPosition();
-          const isTyping = content.length > lastContentLength && content.length - lastContentLength <= 3;
-          lastContentLength = content.length;
-          emitFileChange(currentProject.id, currentFile.id, content, position, isTyping);
-        }
-      }, 1000);
+  editor.onDidChangeModelContent((e) => {
+    const model = editor.getModel();
+    const fileId = model ? modelFileIds.get(model) : null;
+    if (!fileId || !currentProject || isUpdatingFromRemote > 0) {
+      return;
+    }
+    const file = state.files.find(f => f.id === fileId);
+    if (!file) {
+      return;
+    }
+    file.content = model.getValue();
+    scheduleSave(fileId);
+    if (currentFile && currentFile.id === fileId) {
+      updatePreview();
+    }
+    const changes = e.changes
+      .filter(change => change.rangeOffset >= 0 && change.rangeLength >= 0)
+      .map(change => ({
+        rangeOffset: change.rangeOffset,
+        rangeLength: change.rangeLength,
+        text: change.text
+      }));
+    if (changes.length > 0) {
+      emitFileChange(currentProject.id, fileId, changes, editor.getPosition(), true);
     }
   });
 
@@ -243,11 +279,14 @@ async function loadUser() {
       document.getElementById('username').textContent = username;
       
       const avatarEl = document.getElementById('userAvatar');
-      if (data.avatar) {
-        avatarEl.innerHTML = `<img src="${data.avatar}" alt="${username}">`;
+      if (data.avatar && AVATAR_PATTERN.test(data.avatar)) {
+        const img = document.createElement('img');
+        img.src = data.avatar;
+        img.alt = username;
+        avatarEl.textContent = '';
+        avatarEl.appendChild(img);
       } else {
-        const initials = username.substring(0, 2);
-        avatarEl.textContent = initials;
+        avatarEl.textContent = username.substring(0, 2);
       }
       
       updateWelcomeMessage(username);
@@ -384,13 +423,19 @@ async function selectProject(projectId) {
   }
   
   if (currentProject) {
+    await flushAllFiles();
     leaveProject(currentProject.id);
+    disposeAllModels();
   }
 
   const project = state.projects.find(p => p.id === projectId);
   if (!project) return;
   
   currentProject = project;
+  currentFile = null;
+  openTabs = [];
+  state.files = [];
+  window.editorState.files = [];
   window.editorState.currentProject = { id: projectId };
   renderProjects();
   await loadFiles(projectId);
@@ -429,52 +474,76 @@ async function selectProject(projectId) {
   updateURL();
 }
 
+async function fetchFileContent(projectId, fileId) {
+  try {
+    const contentResponse = await fetch(`/api/files/${projectId}/${fileId}/content`);
+    if (contentResponse.ok) {
+      const { content } = await contentResponse.json();
+      return content;
+    }
+  } catch (err) {
+    console.error(`Failed to load content for file ${fileId}`);
+  }
+  return '';
+}
+
 async function loadFiles(projectId) {
   try {
     const response = await fetch(`/api/files/${projectId}`);
-    if (response.ok) {
-      const files = await response.json();
-      
-      const filesWithContent = await Promise.all(
-        files.map(async (file) => {
-          const normalizedFile = normalizeFetchedFile(file);
-          
-          try {
-            const contentResponse = await fetch(`/api/files/${projectId}/${file.id}/content`);
-            if (contentResponse.ok) {
-              const { content } = await contentResponse.json();
-              return { ...normalizedFile, content };
-            }
-          } catch (err) {
-            console.error(`Failed to load content for file ${file.id}`);
-          }
-          
-          return { ...normalizedFile, content: '' };
-        })
-      );
-      
-      state.files = filesWithContent
-        .sort((a, b) => a.path.localeCompare(b.path, undefined, { sensitivity: 'base' }));
+    if (!response.ok) return;
+    const files = await response.json();
+    if (!currentProject || currentProject.id !== projectId) return;
 
-      window.editorState.files = state.files;
+    const previousFiles = new Map(state.files.map(file => [file.id, file]));
 
-      if (currentFile) {
-        const updatedCurrent = state.files.find(f => f.id === currentFile.id);
-        if (updatedCurrent) {
-          currentFile = updatedCurrent;
-        } else {
+    const filesWithContent = await Promise.all(
+      files.map(async (file) => {
+        const normalizedFile = normalizeFetchedFile(file);
+        const previous = previousFiles.get(normalizedFile.id);
+        if (previous) {
+          return { ...normalizedFile, content: previous.content };
+        }
+        const content = await fetchFileContent(projectId, normalizedFile.id);
+        return { ...normalizedFile, content };
+      })
+    );
+
+    if (!currentProject || currentProject.id !== projectId) return;
+
+    const resolvedIds = new Set(filesWithContent.map(file => file.id));
+    for (const fileId of Array.from(fileModels.keys())) {
+      if (!resolvedIds.has(fileId)) {
+        if (currentFile && currentFile.id === fileId) {
           currentFile = null;
         }
+        disposeModel(fileId);
       }
-
-      openTabs = openTabs
-        .map(tab => state.files.find(f => f.id === tab.id))
-        .filter(Boolean);
-
-      renderFiles();
-      renderTabs();
-      checkPreviewAvailability(state.files);
     }
+
+    state.files = filesWithContent
+      .sort((a, b) => a.path.localeCompare(b.path, undefined, { sensitivity: 'base' }));
+
+    window.editorState.files = state.files;
+
+    if (currentFile) {
+      const updatedCurrent = state.files.find(f => f.id === currentFile.id);
+      currentFile = updatedCurrent || null;
+    }
+
+    openTabs = openTabs
+      .map(tab => state.files.find(f => f.id === tab.id))
+      .filter(Boolean);
+
+    for (const file of state.files) {
+      const entry = fileModels.get(file.id);
+      if (entry && !entry.model.isDisposed()) {
+        file.content = entry.model.getValue();
+      }
+    }
+
+    renderFiles();
+    renderTabs();
+    checkPreviewAvailability(state.files);
   } catch (err) {
     console.error('Failed to load files');
   }
@@ -543,6 +612,131 @@ async function handleDeleteFolderRequest(path, fileIds = []) {
   }
 }
 
+function setSaveStatus(status, fileName = '') {
+  let statusEl = document.getElementById('saveStatus');
+  if (!statusEl) {
+    const statusbar = document.querySelector('.statusbar-right');
+    if (!statusbar) return;
+    statusEl = document.createElement('span');
+    statusEl.id = 'saveStatus';
+    statusEl.className = 'save-status';
+    const cursorEl = document.getElementById('cursorPosition');
+    statusbar.insertBefore(statusEl, cursorEl || null);
+  }
+  if (status === 'saving') {
+    statusEl.textContent = 'Saving...';
+  } else if (status === 'error') {
+    statusEl.textContent = fileName ? `Save failed: ${fileName}` : 'Save failed';
+  } else if (status === 'saved') {
+    statusEl.textContent = 'Saved';
+  } else {
+    statusEl.textContent = '';
+  }
+}
+
+function getModelEntry(file) {
+  let entry = fileModels.get(file.id);
+  if (!entry) {
+    const projectId = currentProject ? currentProject.id : 0;
+    const uri = monaco.Uri.parse(`inmemory://project/${projectId}/${file.id}/${encodeURIComponent(file.name)}`);
+    const model = monaco.editor.createModel(file.content || '', detectLanguage(file.name), uri);
+    modelFileIds.set(model, file.id);
+    entry = { model, viewState: null };
+    fileModels.set(file.id, entry);
+  }
+  return entry;
+}
+
+function disposeModel(fileId) {
+  const entry = fileModels.get(fileId);
+  if (!entry) return;
+  if (editor && editor.getModel() === entry.model) {
+    editor.setModel(null);
+  }
+  entry.model.dispose();
+  fileModels.delete(fileId);
+}
+
+function disposeAllModels() {
+  if (editor) {
+    editor.setModel(null);
+  }
+  for (const entry of fileModels.values()) {
+    entry.model.dispose();
+  }
+  fileModels.clear();
+  saveTimers.forEach(timer => clearTimeout(timer));
+  saveTimers.clear();
+}
+
+function scheduleSave(fileId) {
+  const existing = saveTimers.get(fileId);
+  if (existing) {
+    clearTimeout(existing);
+  }
+  saveTimers.set(fileId, setTimeout(() => {
+    saveTimers.delete(fileId);
+    saveFileById(fileId);
+  }, 1000));
+}
+
+function flushFile(fileId) {
+  const timer = saveTimers.get(fileId);
+  if (!timer) {
+    return Promise.resolve();
+  }
+  clearTimeout(timer);
+  saveTimers.delete(fileId);
+  return saveFileById(fileId);
+}
+
+function flushAllFiles() {
+  const pending = Array.from(saveTimers.keys());
+  return Promise.all(pending.map(fileId => flushFile(fileId)));
+}
+
+async function saveFileById(fileId, notify = false) {
+  const entry = fileModels.get(fileId);
+  const projectId = currentProject ? currentProject.id : null;
+  const file = state.files.find(f => f.id === fileId);
+  if (!entry || !projectId || !file) {
+    return;
+  }
+  const content = entry.model.getValue();
+  const version = (saveVersions.get(fileId) || 0) + 1;
+  saveVersions.set(fileId, version);
+  setSaveStatus('saving');
+
+  try {
+    const response = await fetchWithCSRF(`/api/files/${projectId}/${fileId}`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ content })
+    });
+    if (!response.ok) {
+      let message = `HTTP ${response.status}`;
+      try {
+        const data = await response.json();
+        if (data && data.error) message = data.error;
+      } catch (parseErr) {
+      }
+      throw new Error(message);
+    }
+    file.content = content;
+    if (saveVersions.get(fileId) === version) {
+      setSaveStatus('saved');
+    }
+    if (notify) {
+      showToast('File saved', 'success');
+    }
+  } catch (err) {
+    if (saveVersions.get(fileId) === version) {
+      setSaveStatus('error', file.name);
+    }
+    showToast(`Failed to save "${file.name}": ${err.message}`, 'error');
+  }
+}
+
 function openFile(fileId) {
   const file = state.files.find(f => f.id === fileId);
   if (!file) return;
@@ -551,6 +745,14 @@ function openFile(fileId) {
     console.warn('Editor not initialized yet, waiting...');
     setTimeout(() => openFile(fileId), 100);
     return;
+  }
+
+  if (currentFile && currentFile.id !== fileId) {
+    const previous = fileModels.get(currentFile.id);
+    if (previous && editor.getModel() === previous.model) {
+      previous.viewState = editor.saveViewState();
+    }
+    flushFile(currentFile.id);
   }
   
   currentFile = file;
@@ -569,28 +771,31 @@ function openFile(fileId) {
   }
   
   const ext = file.name.split('.').pop().toLowerCase();
-  const imageExts = ['jpg', 'jpeg', 'png', 'gif', 'webp', 'svg', 'ico', 'bmp'];
-  const videoExts = ['mp4', 'webm', 'mov', 'avi'];
-  const audioExts = ['mp3', 'wav', 'ogg'];
+  const isMedia = IMAGE_EXTS.includes(ext) || VIDEO_EXTS.includes(ext) || AUDIO_EXTS.includes(ext);
+  const isBinary = isMedia || BINARY_EXTS.includes(ext) || !isTextFileName(file.name);
   
-  if (imageExts.includes(ext) || videoExts.includes(ext) || audioExts.includes(ext)) {
-    showMediaViewer(file, ext, imageExts, videoExts, audioExts);
+  if (isMedia) {
+    showMediaViewer(file, ext, IMAGE_EXTS, VIDEO_EXTS, AUDIO_EXTS);
+  } else if (isBinary) {
+    showUnsupportedViewer(file);
   } else {
     hideMediaViewer();
     
-    if (!editor) {
-      console.error('Editor not initialized');
-      return;
+    const entry = getModelEntry(file);
+    if (editor.getModel() !== entry.model) {
+      editor.setModel(entry.model);
+    }
+    if (entry.viewState) {
+      editor.restoreViewState(entry.viewState);
+    }
+    const model = editor.getModel();
+    const language = detectLanguage(file.name);
+    if (model && model.getLanguageId() !== language) {
+      monaco.editor.setModelLanguage(model, language);
     }
     
-    editor.setValue(file.content || '');
-    const language = detectLanguage(file.name);
-    monaco.editor.setModelLanguage(editor.getModel(), language);
-    
-    const editorEl = document.getElementById('monacoEditor');
     editorEl.classList.add('active');
     
-    const previewPanel = document.getElementById('previewPanel');
     if (!previewPanel || !previewPanel.classList.contains('active')) {
       editorEl.style.width = '100%';
       editorEl.classList.remove('split');
@@ -672,6 +877,43 @@ function showMediaViewer(file, ext, imageExts, videoExts, audioExts) {
   }
 }
 
+function showUnsupportedViewer(file) {
+  document.getElementById('monacoEditor').classList.remove('active');
+  let mediaViewer = document.getElementById('mediaViewer');
+  if (!mediaViewer) {
+    mediaViewer = document.createElement('div');
+    mediaViewer.id = 'mediaViewer';
+    mediaViewer.className = 'media-viewer';
+    document.querySelector('.editor-container').appendChild(mediaViewer);
+  }
+  mediaViewer.classList.add('active');
+  mediaViewer.innerHTML = '';
+
+  const container = document.createElement('div');
+  container.className = 'media-error';
+
+  const title = document.createElement('div');
+  title.className = 'media-error-title';
+  title.textContent = 'Binary file';
+
+  const message = document.createElement('div');
+  message.className = 'media-error-message';
+  message.textContent = `"${file.name}" cannot be edited as text.`;
+
+  const link = document.createElement('a');
+  link.href = typeof file.content === 'string' && file.content.startsWith('data:') ? file.content : '#';
+  link.download = file.name;
+  link.textContent = 'Download';
+  link.className = 'statusbar-btn';
+  link.style.marginTop = '12px';
+  link.style.display = 'inline-block';
+
+  container.appendChild(title);
+  container.appendChild(message);
+  container.appendChild(link);
+  mediaViewer.appendChild(container);
+}
+
 function hideMediaViewer() {
   const mediaViewer = document.getElementById('mediaViewer');
   if (mediaViewer) {
@@ -710,14 +952,17 @@ function renderTabs() {
 function closeTab(fileId) {
   const index = openTabs.findIndex(t => t.id === fileId);
   if (index === -1) return;
-  
+
+  flushFile(fileId);
   openTabs.splice(index, 1);
   
   if (currentFile?.id === fileId) {
+    disposeModel(fileId);
     if (openTabs.length > 0) {
       openFile(openTabs[Math.max(0, index - 1)].id);
     } else {
       currentFile = null;
+      hideMediaViewer();
       document.getElementById('monacoEditor').classList.remove('active');
       document.getElementById('welcomeScreen').classList.remove('hidden');
       const fileInfoEl = document.getElementById('fileInfo');
@@ -728,28 +973,24 @@ function closeTab(fileId) {
       updateFileInfoVisibility();
       updateURL();
     }
+  } else if (!openTabs.find(t => t.id === fileId)) {
+    disposeModel(fileId);
   }
   
   renderTabs();
 }
 
-async function saveFile() {
-  if (!currentFile || !currentProject || !editor) return;
-  
-  const content = editor.getValue();
-  
-  try {
-    await fetchWithCSRF(`/api/files/${currentProject.id}/${currentFile.id}`, {
-      method: 'PUT',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ content })
-    });
-    
-    currentFile.content = content;
-  } catch (err) {
-    console.error('Failed to save file');
+async function saveCurrentFile(notify = true) {
+  if (!currentFile || !currentProject || !fileModels.has(currentFile.id)) return;
+  const timer = saveTimers.get(currentFile.id);
+  if (timer) {
+    clearTimeout(timer);
+    saveTimers.delete(currentFile.id);
   }
+  await saveFileById(currentFile.id, notify);
 }
+
+window.saveCurrentFile = saveCurrentFile;
 
 async function downloadProject(projectId) {
   try {
@@ -791,15 +1032,20 @@ async function downloadProject(projectId) {
         console.error(`Failed to load content for file ${file.name}:`, err);
       }
 
-      if (file.is_media === 1 || file.is_media === true) {
-        if (content && content.startsWith('data:')) {
-          const base64Data = content.split(',')[1];
-          const binaryString = atob(base64Data);
-          const bytes = new Uint8Array(binaryString.length);
-          for (let i = 0; i < binaryString.length; i++) {
-            bytes[i] = binaryString.charCodeAt(i);
+      const isBinary = !isTextFileName(file.name);
+      if (isBinary) {
+        if (typeof content === 'string' && content.startsWith('data:')) {
+          const base64Data = content.slice(content.indexOf(',') + 1);
+          try {
+            const binaryString = atob(base64Data);
+            const bytes = new Uint8Array(binaryString.length);
+            for (let i = 0; i < binaryString.length; i++) {
+              bytes[i] = binaryString.charCodeAt(i);
+            }
+            projectFolder.file(safePath, bytes, { binary: true });
+          } catch (decodeErr) {
+            console.error(`Failed to decode binary file ${file.name}`);
           }
-          projectFolder.file(safePath, bytes, { binary: true });
         } else {
           projectFolder.file(safePath, content, { binary: true });
         }
@@ -831,7 +1077,9 @@ async function deleteProject(projectId) {
     
     if (response.ok) {
       if (currentProject?.id === projectId) {
+        await flushAllFiles();
         leaveProject(currentProject.id);
+        disposeAllModels();
         
         currentProject = null;
         state.files = [];
@@ -840,10 +1088,6 @@ async function deleteProject(projectId) {
         
         window.editorState.files = [];
         window.editorState.projects = state.projects.filter(p => p.id !== projectId);
-        
-        if (editor) {
-          editor.setValue('');
-        }
         
         hideMediaViewer();
         
@@ -1018,9 +1262,18 @@ function setupEventListeners() {
     document.getElementById('fileUploadInput').click();
   });
 
+  const readFileAsDataUrl = (file) => new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = (event) => resolve(event.target.result);
+    reader.onerror = () => reject(reader.error || new Error('Failed to read file'));
+    reader.readAsDataURL(file);
+  });
+
   document.getElementById('fileUploadInput').addEventListener('change', async (e) => {
     const files = Array.from(e.target.files);
-    if (files.length === 0 || !currentProject) return;
+    const projectId = currentProject ? currentProject.id : null;
+    e.target.value = '';
+    if (files.length === 0 || !projectId) return;
 
     const maxSize = 50 * 1024 * 1024;
     const rejectedFiles = [];
@@ -1039,74 +1292,47 @@ function setupEventListeners() {
     }
 
     for (const file of validFiles) {
-      const ext = file.name.split('.').pop().toLowerCase();
-      const mediaExts = ['jpg', 'jpeg', 'png', 'gif', 'webp', 'svg', 'ico', 'bmp', 'mp4', 'webm', 'mov', 'avi', 'mp3', 'wav', 'ogg'];
-      
-      if (mediaExts.includes(ext)) {
-        const reader = new FileReader();
-        reader.onload = async (event) => {
-          const content = event.target.result;
-          const language = detectLanguage(file.name);
+      const isText = isTextFileName(file.name);
+      let content;
+      try {
+        content = isText ? await file.text() : await readFileAsDataUrl(file);
+      } catch (readErr) {
+        alert(`Failed to read ${file.name}`);
+        continue;
+      }
 
-          try {
-            const response = await fetchWithCSRF(`/api/files/${currentProject.id}`, {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({
-                name: file.name,
-                path: file.name,
-                content,
-                language,
-                isMedia: true
-              })
-            });
-            
-            if (!response.ok) {
-              const error = await response.json();
-              alert(error.error || 'Failed to upload file');
-            } else {
-              await loadFiles(currentProject.id);
-            }
-          } catch (err) {
-            console.error('Failed to upload file:', file.name);
-          }
-        };
-        reader.readAsDataURL(file);
-      } else {
-        const reader = new FileReader();
-        reader.onload = async (event) => {
-          const content = event.target.result;
-          const language = detectLanguage(file.name);
+      const language = detectLanguage(file.name);
+      try {
+        const response = await fetchWithCSRF(`/api/files/${projectId}`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            name: file.name,
+            path: file.name,
+            content,
+            language,
+            isMedia: !isText
+          })
+        });
 
+        if (!response.ok) {
+          let message = 'Failed to upload file';
           try {
-            const response = await fetchWithCSRF(`/api/files/${currentProject.id}`, {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({
-                name: file.name,
-                path: file.name,
-                content,
-                language,
-                isMedia: false
-              })
-            });
-            
-            if (!response.ok) {
-              const error = await response.json();
-              alert(error.error || 'Failed to upload file');
-            } else {
-              await loadFiles(currentProject.id);
-            }
-          } catch (err) {
-            console.error('Failed to upload file:', file.name);
+            const error = await response.json();
+            if (error && error.error) message = error.error;
+          } catch (parseErr) {
           }
-        };
-        reader.readAsText(file);
+          alert(`${file.name}: ${message}`);
+        }
+      } catch (err) {
+        console.error('Failed to upload file:', file.name);
+        alert(`Failed to upload ${file.name}`);
       }
     }
 
-    setTimeout(() => loadFiles(currentProject.id), 500);
-    e.target.value = '';
+    if (currentProject && currentProject.id === projectId) {
+      await loadFiles(projectId);
+    }
   });
   
   document.getElementById('newProject').addEventListener('click', () => {
@@ -1236,28 +1462,6 @@ function setupEventListeners() {
     }
   });
   
-  document.addEventListener('keydown', (e) => {
-    if ((e.ctrlKey || e.metaKey) && e.key === 's') {
-      e.preventDefault();
-      if (currentFile) {
-        saveFile();
-      }
-    }
-    
-    if ((e.ctrlKey || e.metaKey) && e.key === 'n') {
-      e.preventDefault();
-      if (currentProject) {
-        document.getElementById('newFile').click();
-      }
-    }
-    
-    if ((e.ctrlKey || e.metaKey) && e.key === 'f') {
-      e.preventDefault();
-      if (editor && currentFile) {
-        editor.trigger('', 'actions.find');
-      }
-    }
-  });
 }
 
 function applyTheme() {
@@ -1391,57 +1595,63 @@ function escapeHtml(text) {
     .replace(/'/g, '&#39;');
 }
 
-function setupCollaborationHandlers() {
-  let typingAnimation = null;
+function applyRemoteChanges(fileId, changes) {
+  const file = state.files.find(f => f.id === fileId);
+  if (!file || !Array.isArray(changes)) return;
 
-  window.onFileUpdatedByOther = (fileId, content, username, isTyping) => {
-    if (!editor) return;
-    
-    const file = state.files.find(f => f.id === fileId);
-    if (!file) return;
-    
-    const oldContent = file.content;
-    file.content = content;
-    
-    if (currentFile && currentFile.id === fileId) {
-      isUpdatingFromRemote = true;
-      
-      if (isTyping && content.length > oldContent.length) {
-        if (typingAnimation) clearTimeout(typingAnimation);
-        
-        const diff = content.length - oldContent.length;
-        const added = content.slice(oldContent.length);
-        let currentContent = oldContent;
-        let charIndex = 0;
-        
-        const typeChar = () => {
-          if (!editor || charIndex >= added.length) {
-            isUpdatingFromRemote = false;
-            return;
-          }
-          currentContent += added[charIndex];
-          const position = editor.getPosition();
-          editor.setValue(currentContent);
-          editor.setPosition(position);
-          charIndex++;
-          typingAnimation = setTimeout(typeChar, 30);
-        };
-        
-        typeChar();
-      } else {
-        if (editor) {
-          const position = editor.getPosition();
-          editor.setValue(content);
-          editor.setPosition(position);
-        }
-        setTimeout(() => {
-          isUpdatingFromRemote = false;
-        }, 100);
-      }
+  const entry = fileModels.get(fileId);
+  if (!entry || entry.model.isDisposed()) {
+    let content = file.content || '';
+    for (const change of changes) {
+      if (!change || !Number.isInteger(change.rangeOffset) || !Number.isInteger(change.rangeLength)) continue;
+      content = content.slice(0, change.rangeOffset) + change.text + content.slice(change.rangeOffset + change.rangeLength);
     }
+    file.content = content;
+    return;
+  }
+
+  const model = entry.model;
+  const length = model.getValueLength();
+  const validChanges = changes.filter(change =>
+    change && Number.isInteger(change.rangeOffset) && Number.isInteger(change.rangeLength)
+    && typeof change.text === 'string'
+    && change.rangeOffset >= 0
+    && change.rangeOffset + change.rangeLength <= length
+  );
+  if (validChanges.length !== changes.length) {
+    return;
+  }
+
+  const edits = validChanges.map(change => ({
+    range: monaco.Range.fromPositions(
+      model.getPositionAt(change.rangeOffset),
+      model.getPositionAt(change.rangeOffset + change.rangeLength)
+    ),
+    text: change.text
+  }));
+
+  isUpdatingFromRemote += 1;
+  try {
+    if (edits.length > 0) {
+      model.applyEdits(edits);
+    }
+  } finally {
+    isUpdatingFromRemote -= 1;
+  }
+
+  file.content = model.getValue();
+  if (currentFile && currentFile.id === fileId) {
+    updatePreview();
+  }
+}
+
+function setupCollaborationHandlers() {
+  window.onFileUpdatedByOther = (fileId, changes, username) => {
+    applyRemoteChanges(fileId, changes);
   };
 
   window.onFileAddedByOther = async (file, username) => {
+    if (!currentProject) return;
     await loadFiles(currentProject.id);
   };
 
@@ -1449,6 +1659,7 @@ function setupCollaborationHandlers() {
     if (currentFile && currentFile.id === fileId) {
       closeTab(fileId);
     }
+    if (!currentProject) return;
     await loadFiles(currentProject.id);
   };
 
@@ -1460,10 +1671,15 @@ function setupCollaborationHandlers() {
   };
 
   window.clearEditor = () => {
+    if (currentProject) {
+      flushAllFiles();
+    }
+    disposeAllModels();
     currentProject = null;
     currentFile = null;
     openTabs = [];
     state.files = [];
+    window.editorState.files = [];
     renderProjects();
     renderFiles();
     renderTabs();
@@ -1478,9 +1694,6 @@ function setupCollaborationHandlers() {
     document.getElementById('newFile').disabled = true;
     document.getElementById('uploadFile').disabled = true;
     hideMediaViewer();
-    const params = new URLSearchParams(window.location.search);
-    params.delete('project');
-    params.delete('file');
     window.history.replaceState({}, '', '/editor');
   };
 }

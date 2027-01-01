@@ -6,6 +6,8 @@ let socket = null;
 let chatMessages = [];
 let isChatTabOpen = false;
 let currentPing = 0;
+const MAX_CHAT_MESSAGES = 200;
+const AVATAR_PATTERN = /^data:image\/(jpeg|jpg|png|webp);base64,[A-Za-z0-9+/]+={0,2}$/;
 
 export function initChat(socketInstance) {
   socket = socketInstance;
@@ -159,6 +161,9 @@ function handleNewChatMessage({ message, responseTime }) {
   chatMessages.sort((a, b) => {
     return new Date(a.created_at) - new Date(b.created_at);
   });
+  if (chatMessages.length > MAX_CHAT_MESSAGES) {
+    chatMessages = chatMessages.slice(-MAX_CHAT_MESSAGES);
+  }
 
   if (isChatTabOpen) {
     addMessageToUI(message, isCurrentUser);
@@ -185,7 +190,10 @@ function addMessageToUI(message, isCurrentUser) {
   messageEl.style.transform = isCurrentUser ? 'translateX(20px) scale(0.95)' : 'translateX(-20px) scale(0.95)';
   
   messagesContainer.appendChild(messageEl);
-  
+  while (messagesContainer.children.length > MAX_CHAT_MESSAGES) {
+    messagesContainer.firstElementChild.remove();
+  }
+
   requestAnimationFrame(() => {
     messageEl.style.transition = 'opacity 0.3s cubic-bezier(0.16, 1, 0.3, 1), transform 0.3s cubic-bezier(0.16, 1, 0.3, 1)';
     messageEl.style.opacity = '1';
@@ -222,7 +230,8 @@ function createMessageElement(message, isCurrentUser) {
     });
   }
 
-  const avatarHtml = message.avatar 
+  const hasAvatar = typeof message.avatar === 'string' && AVATAR_PATTERN.test(message.avatar);
+  const avatarHtml = hasAvatar
     ? `<img src="${escapeHtml(message.avatar)}" alt="${escapeHtml(message.username)}" class="chat-avatar">`
     : `<div class="chat-avatar-text">${escapeHtml(message.username.substring(0, 2).toUpperCase())}</div>`;
 
@@ -269,9 +278,12 @@ export async function loadChatMessages(projectId) {
           return new Date(a.created_at) - new Date(b.created_at);
         });
       } else if (chatMessages.length === 0) {
-        chatMessages = loadedMessages.sort((a, b) => {
+        chatMessages = [...loadedMessages].sort((a, b) => {
           return new Date(a.created_at) - new Date(b.created_at);
         });
+      }
+      if (chatMessages.length > MAX_CHAT_MESSAGES) {
+        chatMessages = chatMessages.slice(-MAX_CHAT_MESSAGES);
       }
       
       if (isChatTabOpen) {

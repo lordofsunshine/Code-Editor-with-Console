@@ -3,9 +3,11 @@ import fastifyStatic from '@fastify/static';
 import fastifyCookie from '@fastify/cookie';
 import fastifySession from '@fastify/session';
 import fastifyHelmet from '@fastify/helmet';
-import fastifyCors from '@fastify/cors';
+import { Signer } from '@fastify/cookie';
 import { fileURLToPath } from 'url';
 import { dirname, join } from 'path';
+import fs from 'fs';
+import { SqliteSessionStore } from './sessionStore.js';
 import { Database } from './database.js';
 import { authRoutes } from './routes/auth.js';
 import { fileRoutes } from './routes/files.js';
@@ -27,7 +29,7 @@ const __dirname = dirname(__filename);
 
 const fastify = Fastify({
   logger: process.env.NODE_ENV === 'production',
-  trustProxy: true,
+  trustProxy: process.env.TRUST_PROXY === 'true',
   bodyLimit: 50 * 1024 * 1024,
   requestIdLogLabel: 'reqId',
   disableRequestLogging: true,
@@ -49,7 +51,33 @@ initCleanupTasks(db);
 
 console.log(chalk.green('Cleanup tasks registered'));
 
-const sessionSecret = process.env.SESSION_SECRET || crypto.randomBytes(32).toString('hex');
+function loadSessionSecret() {
+  if (process.env.SESSION_SECRET) {
+    return process.env.SESSION_SECRET;
+  }
+  const dataDir = process.env.VERCEL ? join(process.env.TMPDIR || '/tmp', 'code-editor-data') : join(process.cwd(), 'data');
+  const secretPath = join(dataDir, '.session-secret');
+  try {
+    if (!fs.existsSync(dataDir)) {
+      fs.mkdirSync(dataDir, { recursive: true });
+    }
+    if (fs.existsSync(secretPath)) {
+      const saved = fs.readFileSync(secretPath, 'utf8').trim();
+      if (saved.length >= 32) {
+        return saved;
+      }
+    }
+    const generated = crypto.randomBytes(32).toString('hex');
+    fs.writeFileSync(secretPath, generated, { mode: 0o600 });
+    return generated;
+  } catch (err) {
+    return crypto.randomBytes(32).toString('hex');
+  }
+}
+
+const sessionSecret = loadSessionSecret();
+const sessionSigner = new Signer([sessionSecret], 'sha256');
+const sessionStore = new SqliteSessionStore(db);
 
 await fastify.register(fastifyHelmet, {
   contentSecurityPolicy: false,
@@ -60,19 +88,19 @@ await fastify.register(fastifyHelmet, {
   hsts: false
 });
 
-await fastify.register(fastifyCors, {
-  origin: true,
-  credentials: true
+await fastify.register(fastifyCookie, {
+  secret: sessionSecret
 });
 
-await fastify.register(fastifyCookie);
-
 await fastify.register(fastifySession, {
-  secret: sessionSecret,
+  secret: sessionSigner,
+  store: sessionStore,
+  cookieName: 'sessionId',
   cookie: {
-    secure: process.env.NODE_ENV === 'production',
+    secure: process.env.COOKIE_SECURE === 'true' || process.env.NODE_ENV === 'production',
     httpOnly: true,
     sameSite: 'strict',
+    path: '/',
     maxAge: 1000 * 60 * 60 * 24 * 7
   },
   saveUninitialized: false,
@@ -87,26 +115,28 @@ fastify.addHook('onRequest', (request, reply, done) => {
 });
 
 fastify.addHook('preHandler', (request, reply, done) => {
-  const exemptRoutes = ['/api/auth/me'];
   const exemptMethods = ['GET', 'HEAD', 'OPTIONS'];
-  
+
   if (exemptMethods.includes(request.method)) {
     return done();
   }
 
-  if (exemptRoutes.some(route => request.url === route || request.url.startsWith(route + '?'))) {
-    return done();
+  let normalizedPath = request.routeOptions?.url || request.url.split('?')[0];
+  try {
+    normalizedPath = decodeURIComponent(normalizedPath);
+  } catch (err) {
+    return reply.code(400).send({ error: 'Invalid request path' });
   }
-  
-  if (request.url.startsWith('/api/') && request.session?.userId) {
+
+  if (normalizedPath.startsWith('/api/') && request.session?.userId) {
     const clientToken = request.headers['x-csrf-token'];
     const sessionToken = request.session.csrfToken;
-    
-    if (!clientToken || clientToken !== sessionToken) {
+
+    if (!sessionToken || !clientToken || typeof clientToken !== 'string' || clientToken !== sessionToken) {
       return reply.code(403).send({ error: 'Invalid CSRF token' });
     }
   }
-  
+
   done();
 });
 
@@ -246,6 +276,10 @@ fastify.setErrorHandler((error, request, reply) => {
     } else {
       reply.status(401).send({ error: 'Unauthorized' });
     }
+  } else if (error.statusCode && error.statusCode >= 400 && error.statusCode < 500) {
+    const statusCode = error.statusCode;
+    const message = statusCode === 413 ? 'Payload too large' : (error.message || 'Request error');
+    reply.status(statusCode).send({ error: message });
   } else {
     fastify.log.error(error);
     if (request.headers.accept && request.headers.accept.includes('text/html')) {
@@ -258,15 +292,20 @@ fastify.setErrorHandler((error, request, reply) => {
 
 const start = async () => {
   try {
-    await fastify.listen({ port: 3000, host: '0.0.0.0' });
+    const port = Number(process.env.PORT) || 3000;
+    const host = process.env.HOST || '127.0.0.1';
+    await fastify.listen({ port, host });
     
-    const io = initSocket(fastify.server, db);
+    const io = initSocket(fastify.server, db, {
+      signer: sessionSigner,
+      sessionStore
+    });
     fastify.io = io;
     
     console.log('\n' + chalk.cyan.bold('='.repeat(50)));
     console.log(chalk.green.bold('  code-editor Started Successfully'));
     console.log(chalk.cyan.bold('='.repeat(50)));
-    console.log(chalk.white('  Server:    ') + chalk.yellow.bold('http://localhost:3000'));
+    console.log(chalk.white('  Server:    ') + chalk.yellow.bold(`http://${host}:${port}`));
     console.log(chalk.white('  WebSocket: ') + chalk.green('Initialized'));
     console.log(chalk.white('  Cleanup:   ') + chalk.blue('Scheduled'));
     console.log(chalk.white('  Database:  ') + chalk.magenta('Connected'));

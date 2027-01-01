@@ -1,5 +1,5 @@
 import { initHotkeys, registerHotkey } from './hotkeys.js';
-import { initSearch, setSearchProjectId } from './search.js';
+import { initSearch, setSearchProjectId, showSearch } from './search.js';
 import { initSettings, showSettings } from './settings.js';
 import { showToast } from './collaboration.js';
 import { fetchWithCSRF } from './utils.js';
@@ -68,6 +68,30 @@ function setupHotkeys() {
       showToast('Please select a project first', 'error');
     }
   });
+
+  registerHotkey('ctrl+f', (e) => {
+    e.preventDefault();
+    if (editorInstance && currentFileId) {
+      editorInstance.trigger('', 'actions.find');
+    }
+  });
+
+  registerHotkey('meta+f', (e) => {
+    e.preventDefault();
+    if (editorInstance && currentFileId) {
+      editorInstance.trigger('', 'actions.find');
+    }
+  });
+
+  registerHotkey('ctrl+shift+f', (e) => {
+    e.preventDefault();
+    showSearch();
+  });
+
+  registerHotkey('meta+shift+f', (e) => {
+    e.preventDefault();
+    showSearch();
+  });
 }
 
 function setupSettingsButton() {
@@ -81,29 +105,8 @@ function setupSettingsButton() {
 
 async function saveCurrentFile() {
   if (!currentFileId || !currentProjectId) return;
-  
-  const content = editorInstance.getValue();
-  
-  try {
-    const response = await fetchWithCSRF(`/api/files/${currentProjectId}/${currentFileId}`, {
-      method: 'PUT',
-      headers: {
-        'Content-Type': 'application/json'
-      },
-      body: JSON.stringify({ content })
-    });
-
-    if (response.ok) {
-      showToast('File saved successfully', 'success');
-      if (window.emitFileChangeSilent) {
-        window.emitFileChangeSilent(currentFileId, content);
-      }
-    } else {
-      const error = await response.json();
-      showToast(error.error || 'Failed to save file', 'error');
-    }
-  } catch (err) {
-    showToast('Failed to save file', 'error');
+  if (typeof window.saveCurrentFile === 'function') {
+    await window.saveCurrentFile(true);
   }
 }
 
